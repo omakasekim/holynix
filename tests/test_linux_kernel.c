@@ -1085,6 +1085,73 @@ static void test_json_introspection_and_doldoc_modes(void) {
     ASSERT_STR_CONTAINS(out, "\"unclosed_tags\":1", "doldoc --json detects unclosed DolDoc tag safely");
 }
 
+/*
+ * ============================================================================
+ * [TDD Suite 19] Shell Expansion, Quoting, Variables & Exit Status
+ * ============================================================================
+ */
+#define ASSERT_OUTPUT(cmd, expected, msg) do { \
+    char _o[4096]; \
+    exec_holy_unix((cmd), _o, sizeof(_o)); \
+    ASSERT_TRUE(strcmp(_o, (expected)) == 0, msg); \
+    if (strcmp(_o, (expected)) != 0) printf("      got: [%s]\n      want: [%s]\n", _o, (expected)); \
+} while (0)
+
+static void test_shell_expansion_and_status(void) {
+    char out[4096];
+    printf(COLOR_CYAN "\n=== [TDD Suite 19] Shell Expansion, Quoting, Variables & Exit Status ===\n" COLOR_RESET);
+
+    /* 19.1 Variables */
+    ASSERT_OUTPUT("X=5; echo $X", "5\n", "NAME=value sets a shell variable");
+    ASSERT_OUTPUT("X=1; X=2 echo inner; echo $X", "inner\n1\n", "NAME=value before a command applies to that command only");
+    ASSERT_OUTPUT("Y=temp printenv Y; echo after:$Y", "temp\nafter:\n", "a temporary variable is visible to the command, then removed");
+    ASSERT_OUTPUT("X=1; unset X; echo [$X]", "[]\n", "unset removes a variable");
+    ASSERT_OUTPUT("echo ${HOME} ${NOPE:-fallback} ${#HOME}", "/home/terry fallback 11\n", "${NAME}, ${NAME:-word} and ${#NAME}");
+    ASSERT_OUTPUT("echo $UNSET_VAR end", "end\n", "an unquoted empty expansion is dropped");
+    ASSERT_OUTPUT("echo \"$UNSET_VAR\" end", " end\n", "a quoted empty expansion is kept as an empty word");
+    ASSERT_OUTPUT("X='$HOME'; echo $X", "$HOME\n", "a value is expanded once, not again by echo");
+    ASSERT_OUTPUT("echo cost \\$5", "cost $5\n", "\\$ is a literal dollar sign");
+
+    /* 19.2 Arithmetic expansion */
+    ASSERT_OUTPUT("echo $((1+2*3)) $((7/2)) $((7%3)) $((-(2+3))) $((1<<4)) $((3>2))", "7 3 1 -5 16 1\n", "$(( )) follows C precedence");
+    ASSERT_OUTPUT("X=10; echo $((X*2)) $(($X-1))", "20 9\n", "$(( )) reads variables with or without $");
+    ASSERT_OUTPUT("echo $((9223372036854775807+1)) $((-9223372036854775808/-1))", "-9223372036854775808 -9223372036854775808\n", "$(( )) wraps on overflow instead of crashing");
+    ASSERT_OUTPUT("echo $((0 && 1/0)) $((1 || 1/0))", "0 1\n", "&& and || in $(( )) short-circuit");
+    int rc = exec_holy_unix("echo $((1/0))", out, sizeof(out));
+    ASSERT_STR_CONTAINS(out, "division by zero", "$((1/0)) reports division by zero");
+    ASSERT_TRUE(rc == 1, "a failed expansion does not run the command and exits 1");
+    ASSERT_OUTPUT("i=0; while [ $i -lt 3 ]; do echo i=$i; i=$((i+1)); done", "i=0\ni=1\ni=2\n", "a while loop counts with $(( ))");
+
+    /* 19.3 Command substitution */
+    ASSERT_OUTPUT("echo $(echo hi) `echo there`", "hi there\n", "$(command) and `command`");
+    ASSERT_OUTPUT("echo \"today: $(echo a b)\"", "today: a b\n", "substitution inside double quotes");
+    ASSERT_OUTPUT("echo $(echo $(echo nested))", "nested\n", "nested substitution");
+    ASSERT_OUTPUT("N=$(echo 42); echo got $N", "got 42\n", "assigning a substitution");
+    ASSERT_OUTPUT("for f in $(echo a b c); do echo item $f; done", "item a\nitem b\nitem c\n", "for over a substitution");
+    ASSERT_OUTPUT("echo $(echo a; echo b)", "a b\n", "a ';' inside $( ) does not end the outer command");
+
+    /* 19.4 Quoting protects operators */
+    ASSERT_OUTPUT("echo \"a|b\" 'c > d' \"e;f\" 'g && h'", "a|b c > d e;f g && h\n", "| > ; && inside quotes are literal");
+    exec_holy_unix("echo 'x > y'; cat y", out, sizeof(out));
+    ASSERT_STR_CONTAINS(out, "No such file", "a quoted > does not create a file");
+
+    /* 19.5 Exit status */
+    ASSERT_OUTPUT("grep zzz /etc/motd && echo WRONG || echo right", "right\n", "a grep with no match fails &&");
+    exec_holy_unix("cat /nope && echo WRONG", out, sizeof(out));
+    ASSERT_STR_NOT_CONTAINS(out, "WRONG", "cat of a missing file fails &&");
+    ASSERT_OUTPUT("false; echo $?; true; echo $?", "1\n0\n", "$? after false and true");
+    exec_holy_unix("ls /nope; echo status=$?", out, sizeof(out));
+    ASSERT_STR_CONTAINS(out, "status=2\n", "ls of a missing path exits 2");
+    ASSERT_TRUE(exec_holy_unix("echo a; false", out, sizeof(out)) == 1, "holy_unix -c exits with the last command's status");
+    ASSERT_TRUE(exec_holy_unix("false | true", out, sizeof(out)) == 0, "a pipeline's status is its last command's");
+    ASSERT_TRUE(exec_holy_unix("if false; then echo x; fi", out, sizeof(out)) == 0, "if with a false condition and no else exits 0");
+    ASSERT_OUTPUT("for f in a b; do echo one $f; echo two $f; done", "one a\ntwo a\none b\ntwo b\n", "a loop body runs every ';'-separated command");
+
+    /* 19.6 mv keeps the source when the copy fails */
+    exec_holy_unix("mkdir /tmp/mvt; echo data > /tmp/mvt/a; mv /tmp/mvt/a /nonexistent/dir/b; cat /tmp/mvt/a", out, sizeof(out));
+    ASSERT_STR_CONTAINS(out, "data", "mv to an impossible destination keeps the source");
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     printf(COLOR_YELLOW "========================================================\n");
@@ -1109,6 +1176,7 @@ int main(int argc, char **argv) {
     test_holyc_parser_and_disassembler();
     test_holyc_compiler_toolchain();
     test_json_introspection_and_doldoc_modes();
+    test_shell_expansion_and_status();
 
     printf("\n" COLOR_YELLOW "========================================================\n");
     printf("  TDD Test Results: " COLOR_GREEN "%d Passed" COLOR_RESET ", "

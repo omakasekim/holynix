@@ -1073,7 +1073,7 @@ I32 main(I32 argc, char **argv) {
         char cmd_copy[1024];
         StrNCpy((U8*)cmd_copy, (const U8*)batch_cmd, sizeof(cmd_copy) - 1);
         ShellExecuteCommandLine(cmd_copy);
-        return 0;
+        return (int)(g_last_exit_code & 0xff); /* like sh -c: the status of the last command */
     }
 
     /* Interactive Terminal OS Session */

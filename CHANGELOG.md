@@ -2,6 +2,18 @@
 
 All notable changes to HolyNix (`holy_unix` and `holyc`) are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Shell variables and expansion (`holysh`)**: `NAME=value` (alone, or before a command for that command only), `unset`, `${NAME}`, `${NAME:-word}`, `${#NAME}`, arithmetic expansion `$(( ))` (C precedence, 64-bit wrapping, short-circuit `&&`/`||`, division-by-zero error), and command substitution `$(command)` / `` `command` `` (nested up to 8 levels). `for` word lists are expanded, and `printenv NAME` prints one variable.
+
+### Fixed
+- `|`, `<`, `>`, `;`, `&&`, `||` and `&` inside quotes or substitutions are no longer treated as operators (`echo 'x > y'` created a file named `y`).
+- Exit status: built-ins that fail (`cat`, `ls`, `cp`, `mv`, `rm`, `mkdir`, `touch`, `kill`) now report it, so `&&`/`||` work after them. A pipeline's status is its last command's, and `holy_unix -c` exits with the last command's status.
+- `mv` no longer deletes the source when copying to the destination fails.
+- `for`/`while`/`if` bodies run every `;`-separated command (only the first one ran correctly before).
+- `echo` and `export` no longer expand `$` a second time (`X='$HOME'; echo $X`), and `\$` gives a literal dollar sign.
+
 ## [0.2.0] - 2026-11-20
 
 ### Added
