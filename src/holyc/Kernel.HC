@@ -1070,9 +1070,15 @@ I32 main(I32 argc, char **argv) {
         g_current_pid = 1;
         CTask *t = TaskGetCurrent();
         if (t) StrCpy(t->cwd, "/home/terry");
-        char cmd_copy[1024];
-        StrNCpy((U8*)cmd_copy, (const U8*)batch_cmd, sizeof(cmd_copy) - 1);
-        ShellExecuteCommandLine(cmd_copy);
+        /* Run like a script, so a command of several lines (and a here-document) works as in sh -c. */
+        static char cmd_copy[8192];
+        size_t cmd_len = strlen(batch_cmd);
+        if (cmd_len >= sizeof(cmd_copy)) {
+            Print("holysh: -c: the command is longer than %zu characters\n", sizeof(cmd_copy) - 1);
+            return 2;
+        }
+        memcpy(cmd_copy, batch_cmd, cmd_len + 1);
+        ShellRunScriptText(cmd_copy, "-c");
         return (int)(g_last_exit_code & 0xff); /* like sh -c: the status of the last command */
     }
 

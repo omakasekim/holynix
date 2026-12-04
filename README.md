@@ -91,7 +91,7 @@ The operating system runs directly inside any standard terminal (macOS Terminal,
 * **Kernel Module Subsystem (`lsmod`, `insmod`, `rmmod`, `/proc/modules`)**: Microkernel dynamic module loading, registration, dependency tracking, and live unloading.
 * **Virtual Memory & IPC Diagnostics (`vmstat`, `/proc/vmstat`, `ulimit`, `pstree`, `ipcs`)**: Page cache diagnostics, process hierarchy visualizer, resource limits, and shared memory / semaphore facility inspection.
 * **Scripting Loops & Conditionals**: Shell script control flow supporting `for var in ...; do ... done`, `if cond; then ... elif ...; else ... fi`, `while`/`until ...; do ... done`, `case WORD in PATTERN) ...;; esac`, `break`, `continue`, nested to any depth, and the `test` / `[` `]` evaluation utility.
-* **Shell Language**: variables (`NAME=value`, `unset`, `${NAME:-word}`, `${#NAME}`), arithmetic `$(( ))`, command substitution `$(...)` and `` `...` ``, functions (`name() { ...; }` with `$1`..`$9`, `$#`, `$@`, `return`), quoting that protects operators, real exit statuses (`$?`, `&&`, `||`, `holy_unix -c`), and redirection of standard output, input and error (`>`, `>>`, `<`, `2>`, `2>&1`, `&>`, `>&2`). Scripts and `source` may spread blocks over several lines.
+* **Shell Language**: variables (`NAME=value`, `unset`, `${NAME:-word}`, `${#NAME}`), arithmetic `$(( ))`, command substitution `$(...)` and `` `...` ``, functions (`name() { ...; }` with `$1`..`$9`, `$#`, `$@`, `return`), quoting that protects operators, real exit statuses (`$?`, `&&`, `||`, `holy_unix -c`), redirection of standard output, input and error (`>`, `>>`, `<`, `2>`, `2>&1`, `&>`, `>&2`), here-documents (`<<EOF`, `<<-EOF`, `<<'EOF'`) and `exit [N]`. Scripts, `source`, `holy_unix -c` and the prompt may spread blocks, quoted strings and `$(...)` over several lines.
 * **System Introspection & Execution Timing (`which`, `type`, `hostname`, `sync`, `who`, `w`, `time`)**: Builtin/alias command locator, dynamic hostname configuration, VFS buffer synchronization, logged-in session monitor, and sub-millisecond execution timing.
 * **POSIX Manual Pages (`/usr/share/man`, `man`, `apropos`, `whatis`)**: Complete on-line manual pages for all 75+ commands and system calls.
 * **HTTP Network Client (`curl` / `fetch`)**: Query HTTP servers, inspect headers (`-i`), view headers only (`-I`), download files directly to VFS (`-o`).
@@ -155,7 +155,7 @@ holynix/
 │       ├── Shell.HC             # Unix terminal shell (holysh) & 80+ builtins
 │       └── Kernel.HC            # Master kernel boot sequence & 45 in-kernel tests
 └── tests/
-    ├── test_linux_kernel.c      # Linux/POSIX compliance TDD test suite (358 tests)
+    ├── test_linux_kernel.c      # Linux/POSIX compliance TDD test suite (388 tests)
     └── run_tests.sh             # Automated end-to-end verification script
 ```
 
@@ -175,7 +175,7 @@ make
 
 ### 3. Run Automated Tests
 ```bash
-# Run in-kernel tests (55/55) + Linux POSIX compliance TDD test suite (358/358)
+# Run in-kernel tests (55/55) + Linux POSIX compliance TDD test suite (388/388)
 make test
 
 # Or run the complete automated end-to-end verification script:
@@ -201,7 +201,7 @@ To run commands non-interactively in batch mode:
 
 HolyNix is verified on every commit across a **4-runner CI matrix** on GitHub Actions:
 
-| Runner OS | Compiler | In-Kernel (55/55) | POSIX TDD (358/358) | End-to-End Suite |
+| Runner OS | Compiler | In-Kernel (55/55) | POSIX TDD (388/388) | End-to-End Suite |
 | :--- | :---: | :---: | :---: | :---: |
 | **Ubuntu Linux** (`ubuntu-latest`) | `gcc` | **PASS** | **PASS** | **PASS** |
 | **Ubuntu Linux** (`ubuntu-latest`) | `clang` | **PASS** | **PASS** | **PASS** |
@@ -212,7 +212,7 @@ HolyNix is verified on every commit across a **4-runner CI matrix** on GitHub Ac
 
 ## Test-Driven Development (TDD) Compliance Matrix
 
-HolyNix incorporates 22 comprehensive TDD suites verifying 358 compliance assertions:
+HolyNix incorporates 23 comprehensive TDD suites verifying 388 compliance assertions:
 
 | Suite | Category | Verifications | Status |
 | :---: | :--- | :--- | :---: |
@@ -238,6 +238,7 @@ HolyNix incorporates 22 comprehensive TDD suites verifying 358 compliance assert
 | **20**| **Redirection** | `2>file`, `2>/dev/null`, `2>&1` into pipes, `&>`, `>&2`, `<` with `>`, unopenable files, missing file names | **100% PASS** |
 | **21**| **Control Flow** | nested `for`/`while`/`if`, `elif`, `until`, `break`, `continue`, unclosed and empty blocks, multi-line scripts via `source` | **100% PASS** |
 | **22**| **Functions & case** | `name() { }`, `function name { }`, `$1`..`$9` `$#` `$@`, `return N`, recursion limit, `case` patterns `* ? [a-z] [!x] \|`, nested `case` | **100% PASS** |
+| **23**| **Here-documents & exit** | `<<EOF` with `$VAR` `$(( ))` `$( )`, `<<'EOF'`, `<<-EOF`, here-documents in pipes, loops, functions, `case` and `$( )`, missing delimiters, size limits, `exit N`, multi-line `-c` | **100% PASS** |
 
 ---
 
@@ -283,6 +284,8 @@ HolyNix incorporates 22 comprehensive TDD suites verifying 358 compliance assert
 | | `while` / `until cond; do ... done` | Conditional loop execution; `break` and `continue` |
 | | `case WORD in PAT\|PAT) ...;; esac` | Pattern matching with `*`, `?`, `[a-z]`, `[!x]` |
 | | `name() { ...; }` | Defines a function; `$1`..`$9`, `$#`, `$@`, `return [N]` |
+| | `cmd <<EOF` ... `EOF` | Here-document: the lines up to `EOF` are the command's input, with `$VAR`, `$(( ))` and `$( )` expanded; `<<'EOF'` keeps them as written, `<<-EOF` strips leading tabs (body up to 4096 characters) |
+| | `exit [N]` | Ends the shell with status `N` (0-255), or with the last command's status |
 | | `NAME=value` / `unset NAME` | Sets (or, before a command, sets for that command) and removes shell variables |
 | | `$(( ))`, `$(...)`, `${NAME:-word}` | Arithmetic, command substitution and parameter expansion |
 | **Multi-User Security** | `id [user]` | Prints real and effective user ID, group ID, and groups |
