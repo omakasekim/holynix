@@ -57,9 +57,21 @@ static U0 ShellErrHook(const char *text, I64 len) {
 #define SHELL_EXIT     -999
 #define SHELL_BREAK    -998
 #define SHELL_CONTINUE -997
-#define SHELL_IS_JUMP(r) ((r) >= SHELL_EXIT && (r) <= SHELL_CONTINUE)
+#define SHELL_RETURN   -996
+#define SHELL_IS_JUMP(r) ((r) >= SHELL_EXIT && (r) <= SHELL_RETURN)
 /* Number of for/while/until loops being run, so break and continue know whether they are inside one. */
 static I64 g_loop_depth = 0;
+
+/* Shell functions: name() { body; } or function name { body; } */
+#define MAX_SHELL_FUNCS 32
+#define MAX_FUNC_DEPTH 64
+class CShellFunc {
+    char name[32];
+    char body[1024];
+};
+static CShellFunc g_funcs[MAX_SHELL_FUNCS];
+static I64 g_func_count = 0;
+static I64 g_func_depth = 0;
 
 /* Depth of for/while/if bodies being run; their commands are not added to the history again. */
 static I64 g_compound_depth = 0;
@@ -67,6 +79,8 @@ static I64 g_compound_depth = 0;
 I64 ShellExecuteCommand(I64 argc, char **argv);
 I64 ShellExecuteCommandLine(char *line);
 static I64 ShellRunScriptText(char *buf, const char *name);
+static I64 ShellCallFunction(I64 idx, I64 argc, char **argv);
+static I64 ShellRunBody(char *body);
 
 #define MAX_ALIASES 32
 
@@ -1457,7 +1471,7 @@ static const char *s_known_builtins[] = {
     "ps", "kill", "uname", "uptime", "whoami", "dmesg", "god", "grep",
     "head", "tail", "wc", "stat", "chmod", "chown", "date", "find",
     "sort", "uniq", "tee", "seq", "ln", "readlink", "df", "du", "diff",
-    "hexdump", "cal", "sleep", "exit", "break", "continue", "export", "unset", "env", "printenv",
+    "hexdump", "cal", "sleep", "exit", "break", "continue", "return", "export", "unset", "env", "printenv",
     "source", ".", "alias", "unalias", "history", "jobs", "fg", "bg",
     "sysctl", "tar", "ping", "netstat", "cron", "crontab", "doldoc",
     "holyless", "bible", "godpassage", "goddoodle", "redsea", "peek",
@@ -3718,6 +3732,29 @@ U0 ShellCmdHelp(I64 argc, char **argv) {
 I64 ShellExecuteCommand(I64 argc, char **argv) {
     if (argc == 0) return 0;
     const char *cmd = argv[0];
+
+    if (strcmp(cmd, "return") == 0) {
+        if (g_func_depth == 0) {
+            Print("holysh: return: can only be used in a function\n");
+            g_last_exit_code = 1;
+            return 1;
+        }
+        if (argc > 1) {
+            char *end = NULL;
+            long long v = strtoll(argv[1], &end, 10);
+            if (end == argv[1] || *end) {
+                Print("holysh: return: %s: numeric argument required\n", argv[1]);
+                g_last_exit_code = 2;
+            } else {
+                g_last_exit_code = v & 0xff;
+            }
+        } /* else the last command's status */
+        return SHELL_RETURN;
+    }
+    for (I64 i = 0; i < g_func_count; ++i) {
+        if (strcmp(g_funcs[i].name, cmd) == 0) return ShellCallFunction(i, argc, argv);
+    }
+
     g_last_exit_code = 0; /* a built-in that reports no failure succeeded */
 
     if (strcmp(cmd, "ls") == 0)          ShellCmdLs(argc, argv);
@@ -4198,13 +4235,16 @@ static Bool ShellExpandAt(const char **pp, char *buf, I64 *len, I64 cap) {
             if (en > (I64)sizeof(expr) - 1) en = sizeof(expr) - 1;
             memcpy(expr, inner + 1, (size_t)en);
             expr[en] = '\0';
+            /* $VAR, ${...} and $(command) inside the expression expand first, as in other shells */
+            char expanded[512];
+            ShellExpandString(expr, expanded, sizeof(expanded));
             I64 v = 0;
             char err[64];
-            if (ShellArith(expr, &v, err, sizeof(err))) {
+            if (!g_expand_failed && ShellArith(expanded, &v, err, sizeof(err))) {
                 char num[32];
                 snprintf(num, sizeof(num), "%lld", (long long)v);
                 ShellAppend(buf, len, cap, num);
-            } else {
+            } else if (!g_expand_failed) {
                 Print("holysh: $((%s)): %s\n", expr, err);
                 g_expand_failed = TRUE;
             }
@@ -4253,8 +4293,9 @@ static Bool ShellExpandAt(const char **pp, char *buf, I64 *len, I64 cap) {
     char name[64];
     I64 ni = 0;
     const char *q = p + 1;
-    if (*q == '?' || isdigit((unsigned char)*q)) {
-        name[ni++] = *q++;
+    if (*q == '?' || *q == '#' || *q == '@' || *q == '*' || isdigit((unsigned char)*q)) {
+        name[ni++] = (*q == '*') ? '@' : *q; /* $* and $@ both give the arguments joined by spaces */
+        q++;
     } else if (isalpha((unsigned char)*q) || *q == '_') {
         while ((isalnum((unsigned char)*q) || *q == '_') && ni < 63) name[ni++] = *q++;
     } else {
@@ -4290,6 +4331,161 @@ static U0 ShellExpandString(const char *in, char *out, I64 cap) {
         p++;
     }
     out[oi] = '\0';
+}
+
+/* Whether character `c` matches the pattern element at `p` (?, [set], \x or a literal). Returns the element's
+ * length when it matches, 0 when it does not. */
+static I64 ShellGlobOne(const char *p, char c) {
+    if (*p == '?') return 1;
+    if (*p == '\\' && p[1]) return p[1] == c ? 2 : 0;
+    if (*p == '[') {
+        const char *q = p + 1;
+        Bool negate = FALSE;
+        if (*q == '!' || *q == '^') { negate = TRUE; q++; }
+        const char *first = q;
+        Bool hit = FALSE;
+        while (*q && (*q != ']' || q == first)) {
+            if (q[1] == '-' && q[2] && q[2] != ']') {
+                if ((unsigned char)c >= (unsigned char)q[0] && (unsigned char)c <= (unsigned char)q[2]) hit = TRUE;
+                q += 3;
+            } else {
+                if (*q == c) hit = TRUE;
+                q++;
+            }
+        }
+        if (*q != ']') return *p == c ? 1 : 0; /* no closing ]: a literal [ */
+        return (hit != negate) ? (I64)(q - p + 1) : 0;
+    }
+    return *p == c ? 1 : 0;
+}
+
+/* Shell pattern matching for case: * ? [abc] [a-z] [!x] and \x, over the whole string. */
+static Bool ShellGlobMatch(const char *p, const char *s) {
+    const char *star_p = NULL;
+    const char *star_s = NULL;
+    while (*s) {
+        if (*p == '*') {
+            while (*p == '*') p++;
+            star_p = p;
+            star_s = s;
+            continue;
+        }
+        I64 adv = *p ? ShellGlobOne(p, *s) : 0;
+        if (adv > 0) {
+            p += adv;
+            s++;
+            continue;
+        }
+        if (star_p) {
+            p = star_p;
+            s = ++star_s;
+            continue;
+        }
+        return FALSE;
+    }
+    while (*p == '*') p++;
+    return *p == '\0';
+}
+
+/* If `s` starts a function definition, its name goes into `name` and the result points just past the '{'. */
+static char *ShellFunctionHeader(char *s, char *name, size_t cap) {
+    char *p = s;
+    Bool keyword = FALSE;
+    if (strncmp(p, "function ", 9) == 0) {
+        keyword = TRUE;
+        p += 9;
+        while (*p && isspace((unsigned char)*p)) p++;
+    }
+    if (!(isalpha((unsigned char)*p) || *p == '_')) return NULL;
+    size_t n = 0;
+    while ((isalnum((unsigned char)*p) || *p == '_' || *p == '-') && n < cap - 1) name[n++] = *p++;
+    name[n] = '\0';
+    if (isalnum((unsigned char)*p) || *p == '_' || *p == '-') return NULL; /* name too long */
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p == '(') {
+        p++;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p != ')') return NULL;
+        p++;
+    } else if (!keyword) {
+        return NULL;
+    }
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p != '{') return NULL;
+    p++;
+    if (*p && !isspace((unsigned char)*p)) return NULL;
+    return p;
+}
+
+static Bool ShellDefineFunction(const char *name, const char *body) {
+    if (body[0] == '\0') {
+        Print("holysh: syntax error: function %s has an empty body\n", name);
+        return FALSE;
+    }
+    I64 slot = -1;
+    for (I64 i = 0; i < g_func_count; ++i) {
+        if (strcmp(g_funcs[i].name, name) == 0) slot = i;
+    }
+    if (slot < 0) {
+        if (g_func_count >= MAX_SHELL_FUNCS) {
+            Print("holysh: %s: too many functions (at most %d)\n", name, MAX_SHELL_FUNCS);
+            return FALSE;
+        }
+        slot = g_func_count++;
+    }
+    snprintf(g_funcs[slot].name, sizeof(g_funcs[slot].name), "%s", name);
+    snprintf(g_funcs[slot].body, sizeof(g_funcs[slot].body), "%s", body);
+    return TRUE;
+}
+
+/* Calls function `idx` with argv[1..] as $1..$9, $# and $@; the caller's parameters come back afterwards. */
+static I64 ShellCallFunction(I64 idx, I64 argc, char **argv) {
+    if (g_func_depth >= MAX_FUNC_DEPTH) {
+        Print("holysh: %s: maximum function nesting (%d) exceeded\n", argv[0], MAX_FUNC_DEPTH);
+        g_last_exit_code = 1;
+        return 1;
+    }
+    static const char *params[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "#", "@" };
+    const I64 n_params = (I64)(sizeof(params) / sizeof(params[0]));
+    char saved[11][MAX_PATH_LEN];
+    Bool had[11];
+    for (I64 i = 0; i < n_params; ++i) {
+        const char *v = ShellGetEnv(params[i]);
+        had[i] = v != NULL;
+        snprintf(saved[i], sizeof(saved[i]), "%s", v ? v : "");
+    }
+    for (I64 i = 1; i <= 9; ++i) {
+        if (i < argc) ShellSetEnv(params[i - 1], argv[i]);
+        else ShellUnsetEnv(params[i - 1]);
+    }
+    char count[16];
+    snprintf(count, sizeof(count), "%lld", (long long)(argc - 1));
+    ShellSetEnv("#", count);
+    char all[MAX_PATH_LEN];
+    all[0] = '\0';
+    for (I64 i = 1; i < argc; ++i) {
+        size_t len = strlen(all);
+        snprintf(all + len, sizeof(all) - len, "%s%s", i > 1 ? " " : "", argv[i]);
+    }
+    ShellSetEnv("@", all);
+
+    char body[1024];
+    snprintf(body, sizeof(body), "%s", g_funcs[idx].body);
+    I64 saved_loop_depth = g_loop_depth;
+    g_loop_depth = 0; /* break and continue do not reach the caller's loops */
+    g_func_depth++;
+    I64 r = ShellRunBody(body);
+    g_func_depth--;
+    g_loop_depth = saved_loop_depth;
+
+    for (I64 i = 0; i < n_params; ++i) {
+        if (had[i]) ShellSetEnv(params[i], saved[i]);
+        else ShellUnsetEnv(params[i]);
+    }
+    if (r == SHELL_EXIT) return SHELL_EXIT;
+    if (r == SHELL_RETURN || SHELL_IS_JUMP(r)) r = g_last_exit_code;
+    g_last_exit_code = r;
+    return r;
 }
 
 /* Whether `word` is an assignment NAME=value. */
@@ -4690,6 +4886,8 @@ static char *ShellScanKeywords(char *s, const char *kw, Bool after_for, I64 *dep
     I64 depth = 0;
     /* The word after for is its variable name; after while/until/if/do/then a command starts. */
     Bool cmd_pos = !after_for;
+    /* After "case WORD", the word "in" is followed by a pattern (or esac), not by more words */
+    Bool case_header = after_for && strcmp(kw ? kw : "", "esac") == 0;
     char *p = s;
     while (*p) {
         if (isspace((unsigned char)*p)) { p++; continue; }
@@ -4721,16 +4919,31 @@ static char *ShellScanKeywords(char *s, const char *kw, Bool after_for, I64 *dep
             p++;
         }
         I64 n = (I64)(p - w);
+        /* A case pattern ("a*)") or a function name ("f()") is followed by commands */
+        if (n > 0 && w[n - 1] == ')' && memchr(w, '(', (size_t)n) == NULL) {
+            cmd_pos = TRUE;
+            continue;
+        }
+        if (n > 2 && w[n - 2] == '(' && w[n - 1] == ')') {
+            cmd_pos = TRUE;
+            continue;
+        }
+        if (case_header && n == 2 && strncmp(w, "in", 2) == 0) {
+            case_header = FALSE;
+            cmd_pos = TRUE;
+            continue;
+        }
         if (!cmd_pos) continue;
 
         #define WORD_IS(k) (n == (I64)strlen(k) && strncmp(w, (k), (size_t)n) == 0)
-        if (WORD_IS("for")) {
+        if (WORD_IS("for") || WORD_IS("case")) {
             depth++;
             cmd_pos = FALSE;
-        } else if (WORD_IS("while") || WORD_IS("until") || WORD_IS("if")) {
+            if (WORD_IS("case")) case_header = TRUE;
+        } else if (WORD_IS("while") || WORD_IS("until") || WORD_IS("if") || WORD_IS("{")) {
             depth++;
             cmd_pos = TRUE;
-        } else if (WORD_IS("done") || WORD_IS("fi")) {
+        } else if (WORD_IS("done") || WORD_IS("fi") || WORD_IS("esac") || WORD_IS("}")) {
             if (kw && depth == 0 && WORD_IS(kw)) return w;
             depth--;
             cmd_pos = FALSE;
@@ -4763,7 +4976,14 @@ static Bool ShellEndsWithContinuation(const char *s) {
     while (n > 0 && isspace((unsigned char)s[n - 1])) n--;
     if (n == 0) return TRUE;
     if (s[n - 1] == '|' || s[n - 1] == '&' || s[n - 1] == ';') return TRUE;
-    static const char *words[] = { "do", "then", "else", "elif", NULL };
+    /* a case pattern line such as "a|b)" has more ')' than '(' */
+    I64 parens = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (s[i] == '(') parens++;
+        else if (s[i] == ')') parens--;
+    }
+    if (parens < 0) return TRUE;
+    static const char *words[] = { "do", "then", "else", "elif", "in", "{", NULL };
     for (I64 i = 0; words[i]; ++i) {
         size_t k = strlen(words[i]);
         if (n >= k && strncmp(s + n - k, words[i], k) == 0 && (n == k || isspace((unsigned char)s[n - k - 1]) || s[n - k - 1] == ';')) {
@@ -4818,6 +5038,85 @@ I64 ShellRunLogicalLine(char *line) {
 
     if (g_subst_depth == 0 && g_compound_depth == 0) TermAddHistory(line);
 
+    /* Scripting: case <word> in <pattern>[|<pattern>]) <cmds> ;; ... esac */
+    if (strncmp(line, "case ", 5) == 0) {
+        char *p_in = ShellFindUnquoted(line + 5, " in ");
+        char *p_esac = ShellFindKeyword(line + 4, "esac", TRUE);
+        if (!p_in || !p_esac || p_in > p_esac) {
+            Print("holysh: syntax error: expected 'case WORD in PATTERN) COMMANDS;; esac'\n");
+            g_last_exit_code = 2;
+            return 2;
+        }
+        char word_raw[256];
+        ShellCopyPart(word_raw, sizeof(word_raw), line + 5, p_in);
+        char word[1024];
+        ShellExpandString(word_raw, word, sizeof(word));
+        char arms[2048];
+        ShellCopyPart(arms, sizeof(arms), p_in + 4, p_esac);
+
+        char *a = arms;
+        while (*a) {
+            while (*a && (isspace((unsigned char)*a) || *a == ';')) a++;
+            if (!*a) break;
+            if (*a == '(') a++;
+            char *close = ShellFindUnquoted(a, ")");
+            if (!close) {
+                Print("holysh: syntax error: case pattern without ')'\n");
+                g_last_exit_code = 2;
+                return 2;
+            }
+            *close = '\0';
+            char *body = close + 1;
+            /* The arm ends at the first ;; outside any block it opens (a nested case has its own ;;) */
+            char *end = NULL;
+            char *scan = body;
+            char *cand;
+            while ((cand = ShellFindUnquoted(scan, ";;")) != NULL) {
+                char saved_c = *cand;
+                *cand = '\0';
+                I64 open = ShellOpenBlocks(body);
+                *cand = saved_c;
+                if (open <= 0) {
+                    end = cand;
+                    break;
+                }
+                scan = cand + 2;
+            }
+            char *next;
+            if (end) {
+                *end = '\0';
+                next = end + 2;
+            } else {
+                next = body + strlen(body);
+            }
+
+            Bool matched = FALSE;
+            char *pat = a;
+            while (pat && !matched) {
+                char *bar = ShellFindUnquoted(pat, "|");
+                if (bar) *bar = '\0';
+                char pat_raw[256];
+                ShellCopyPart(pat_raw, sizeof(pat_raw), pat, pat + strlen(pat));
+                char pat_exp[1024];
+                ShellExpandString(pat_raw, pat_exp, sizeof(pat_exp));
+                if (ShellGlobMatch(pat_exp, word)) matched = TRUE;
+                pat = bar ? bar + 1 : NULL;
+            }
+            if (matched) {
+                char cmds[1024];
+                ShellCopyPart(cmds, sizeof(cmds), body, body + strlen(body));
+                if (cmds[0] == '\0') {
+                    g_last_exit_code = 0;
+                    return 0;
+                }
+                return ShellRunBody(cmds);
+            }
+            a = next;
+        }
+        g_last_exit_code = 0; /* no pattern matched */
+        return 0;
+    }
+
     /* Scripting: for <var> in <words>; do <cmds>; done */
     if (strncmp(line, "for ", 4) == 0) {
         char *p_in = strstr(line, " in ");
@@ -4847,13 +5146,13 @@ I64 ShellRunLogicalLine(char *line) {
                 char body_copy[1024];
                 snprintf(body_copy, sizeof(body_copy), "%s", body);
                 last_res = ShellRunBody(body_copy);
-                if (last_res == SHELL_EXIT) break;
+                if (last_res == SHELL_EXIT || last_res == SHELL_RETURN) break;
                 if (last_res == SHELL_BREAK) { last_res = 0; break; }
                 if (last_res == SHELL_CONTINUE) last_res = 0;
                 item = strtok_r(NULL, " \t\r\n", &saveptr);
             }
             g_loop_depth--;
-            if (last_res == SHELL_EXIT) return SHELL_EXIT;
+            if (last_res == SHELL_EXIT || last_res == SHELL_RETURN) return last_res;
             g_last_exit_code = last_res;
             return last_res;
         }
@@ -4937,7 +5236,7 @@ I64 ShellRunLogicalLine(char *line) {
                 char cond_copy[1024];
                 snprintf(cond_copy, sizeof(cond_copy), "%s", cond);
                 I64 c_res = ShellRunBody(cond_copy);
-                if (c_res == SHELL_EXIT) { last_res = SHELL_EXIT; break; }
+                if (c_res == SHELL_EXIT || c_res == SHELL_RETURN) { last_res = c_res; break; }
                 if (c_res == SHELL_BREAK) { last_res = 0; break; }
                 if (c_res == SHELL_CONTINUE) continue;
                 if (is_until ? (c_res == 0) : (c_res != 0)) break;
@@ -4945,12 +5244,12 @@ I64 ShellRunLogicalLine(char *line) {
                 char body_copy[1024];
                 snprintf(body_copy, sizeof(body_copy), "%s", body);
                 last_res = ShellRunBody(body_copy);
-                if (last_res == SHELL_EXIT) break;
+                if (last_res == SHELL_EXIT || last_res == SHELL_RETURN) break;
                 if (last_res == SHELL_BREAK) { last_res = 0; break; }
                 if (last_res == SHELL_CONTINUE) last_res = 0;
             }
             g_loop_depth--;
-            if (last_res == SHELL_EXIT) return SHELL_EXIT;
+            if (last_res == SHELL_EXIT || last_res == SHELL_RETURN) return last_res;
             g_last_exit_code = last_res; /* the loop's status is its body's, not the final condition's */
             return last_res;
         }
@@ -5061,12 +5360,14 @@ static I64 ShellRunScriptText(char *buf, const char *name) {
     char composite[4096];
     composite[0] = '\0';
     Bool overflow = FALSE;
+    const char *prev_line = "";
 
     while (line) {
         while (*line && isspace((unsigned char)*line)) line++;
         if (*line && *line != '#') {
             size_t clen = strlen(composite);
-            const char *sep = clen == 0 ? "" : (ShellEndsWithContinuation(composite) ? " " : "; ");
+            const char *sep = clen == 0 ? "" : (ShellEndsWithContinuation(prev_line) ? " " : "; ");
+            prev_line = line;
             if (clen + strlen(sep) + strlen(line) + 1 > sizeof(composite)) {
                 overflow = TRUE;
                 break;
@@ -5104,15 +5405,42 @@ I64 ShellExecuteCommandLine(char *line) {
         while (*curr && isspace((unsigned char)*curr)) curr++;
         if (!*curr) break;
 
-        /* Compound command (for/while/until ... done, if ... fi): runs up to its matching closing keyword */
+        /* Function definition: name() { body; } or function name { body; } */
+        char fname[32];
+        char *fbody = ShellFunctionHeader(curr, fname, sizeof(fname));
+        if (fbody) {
+            char *p_close = ShellFindKeyword(fbody, "}", FALSE);
+            if (!p_close) {
+                Print("holysh: syntax error: missing '}' in function %s\n", fname);
+                g_last_exit_code = 2;
+                return 2;
+            }
+            char body[1024];
+            ShellCopyPart(body, sizeof(body), fbody, p_close);
+            if (!ShellDefineFunction(fname, body)) {
+                g_last_exit_code = 1;
+                return 1;
+            }
+            last_res = 0;
+            g_last_exit_code = 0;
+            char *after = p_close + 1;
+            while (*after && isspace((unsigned char)*after)) after++;
+            if (*after == ';') after++;
+            curr = after;
+            continue;
+        }
+
+        /* Compound command (for/while/until ... done, if ... fi, case ... esac): runs up to its closing keyword */
         const char *closer = NULL;
         I64 open_len = 0;
         if (strncmp(curr, "for ", 4) == 0) { closer = "done"; open_len = 3; }
         else if (strncmp(curr, "while ", 6) == 0) { closer = "done"; open_len = 5; }
         else if (strncmp(curr, "until ", 6) == 0) { closer = "done"; open_len = 5; }
         else if (strncmp(curr, "if ", 3) == 0) { closer = "fi"; open_len = 2; }
+        else if (strncmp(curr, "case ", 5) == 0) { closer = "esac"; open_len = 4; }
         if (closer) {
-            char *p_close = ShellFindKeyword(curr + open_len, closer, open_len == 3 && curr[0] == 'f');
+            Bool word_follows = (open_len == 3 && curr[0] == 'f') || (open_len == 4 && curr[0] == 'c');
+            char *p_close = ShellFindKeyword(curr + open_len, closer, word_follows);
             if (!p_close) {
                 Print("holysh: syntax error: missing '%s'\n", closer);
                 g_last_exit_code = 2;
