@@ -28,7 +28,18 @@ static I64 g_env_count = 0;
 static I64 g_last_exit_code = 0;
 static U8 g_oldpwd[MAX_PATH_LEN] = "/home/terry";
 
+/* Command substitution nesting ($(...) inside $(...)), capped so a runaway expansion cannot exhaust the stack. */
+#define MAX_SUBST_DEPTH 8
+static I64 g_subst_depth = 0;
+/* Number of command substitutions run so far; an assignment-only command keeps their exit status. */
+static I64 g_subst_count = 0;
+/* Set when an expansion fails (bad arithmetic, nesting too deep); the command is then not run. */
+static Bool g_expand_failed = FALSE;
+/* Depth of for/while/if bodies being run; their commands are not added to the history again. */
+static I64 g_compound_depth = 0;
+
 I64 ShellExecuteCommand(I64 argc, char **argv);
+I64 ShellExecuteCommandLine(char *line);
 
 #define MAX_ALIASES 32
 
@@ -131,6 +142,17 @@ const char *ShellGetEnv(const char *key) {
     return NULL;
 }
 
+U0 ShellUnsetEnv(const char *key) {
+    if (!key) return;
+    for (I64 i = 0; i < g_env_count; ++i) {
+        if (strcmp(g_env_vars[i].key, key) == 0) {
+            for (I64 j = i; j + 1 < g_env_count; ++j) g_env_vars[j] = g_env_vars[j + 1];
+            g_env_count--;
+            return;
+        }
+    }
+}
+
 U0 ShellInitEnv() {
     ShellInitAliases();
     if (g_env_count > 0) return;
@@ -176,6 +198,7 @@ U0 ShellCmdLs(I64 argc, char **argv) {
     I64 inum = VFSResolvePath(target_path, t ? t->cwd : (const U8*)"/");
     if (inum < 0) {
         Print("ls: cannot access '%s': No such file or directory\n", target_path);
+        g_last_exit_code = 2;
         return;
     }
 
@@ -238,6 +261,7 @@ U0 ShellCmdCat(I64 argc, char **argv) {
         I64 fd = SysOpen((const U8*)argv[i], O_RDONLY);
         if (fd < 0) {
             Print("cat: %s: No such file or directory\n", argv[i]);
+            g_last_exit_code = 1;
             continue;
         }
 
@@ -263,12 +287,7 @@ U0 ShellCmdEcho(I64 argc, char **argv) {
     }
 
     for (I64 i = start; i < argc; ++i) {
-        const char *arg = argv[i];
-        if (arg[0] == '$' && strchr(arg + 1, '$') == NULL && strchr(arg + 1, ',') == NULL && strchr(arg + 1, ' ') == NULL) {
-            const char *val = ShellGetEnv(arg + 1);
-            if (val) arg = val;
-            else arg = "";
-        }
+        const char *arg = argv[i]; /* already expanded by the shell */
 
         SysWrite(STDOUT_FILENO, (const U8*)arg, StrLen((const U8*)arg));
         if (i + 1 < argc) {
@@ -340,11 +359,13 @@ U0 ShellCmdPwd(I64 argc, char **argv) {
 U0 ShellCmdMkdir(I64 argc, char **argv) {
     if (argc < 2) {
         Print("mkdir: missing operand\n");
+        g_last_exit_code = 1;
         return;
     }
     for (I64 i = 1; i < argc; ++i) {
         if (SysMkdir((const U8*)argv[i]) < 0) {
             Print("mkdir: cannot create directory '%s'\n", argv[i]);
+            g_last_exit_code = 1;
         }
     }
 }
@@ -355,12 +376,16 @@ U0 ShellCmdMkdir(I64 argc, char **argv) {
 U0 ShellCmdTouch(I64 argc, char **argv) {
     if (argc < 2) {
         Print("touch: missing file operand\n");
+        g_last_exit_code = 1;
         return;
     }
     for (I64 i = 1; i < argc; ++i) {
         I64 fd = SysOpen((const U8*)argv[i], O_CREAT | O_WRONLY);
         if (fd >= 0) SysClose(fd);
-        else Print("touch: cannot touch '%s'\n", argv[i]);
+        else {
+            Print("touch: cannot touch '%s'\n", argv[i]);
+            g_last_exit_code = 1;
+        }
     }
 }
 
@@ -370,12 +395,14 @@ U0 ShellCmdTouch(I64 argc, char **argv) {
 U0 ShellCmdRm(I64 argc, char **argv) {
     if (argc < 2) {
         Print("rm: missing operand\n");
+        g_last_exit_code = 1;
         return;
     }
     for (I64 i = 1; i < argc; ++i) {
         if (argv[i][0] == '-') continue;
         if (SysUnlink((const U8*)argv[i]) < 0) {
             Print("rm: cannot remove '%s'\n", argv[i]);
+            g_last_exit_code = 1;
         }
     }
 }
@@ -386,17 +413,20 @@ U0 ShellCmdRm(I64 argc, char **argv) {
 U0 ShellCmdCp(I64 argc, char **argv) {
     if (argc < 3) {
         Print("Usage: cp <source> <dest>\n");
+        g_last_exit_code = 1;
         return;
     }
     I64 src_fd = SysOpen((const U8*)argv[1], O_RDONLY);
     if (src_fd < 0) {
         Print("cp: cannot open '%s'\n", argv[1]);
+        g_last_exit_code = 1;
         return;
     }
     I64 dst_fd = SysOpen((const U8*)argv[2], O_CREAT | O_WRONLY | O_TRUNC);
     if (dst_fd < 0) {
         Print("cp: cannot create '%s'\n", argv[2]);
         SysClose(src_fd);
+        g_last_exit_code = 1;
         return;
     }
 
@@ -415,10 +445,16 @@ U0 ShellCmdCp(I64 argc, char **argv) {
 U0 ShellCmdMv(I64 argc, char **argv) {
     if (argc < 3) {
         Print("Usage: mv <source> <dest>\n");
+        g_last_exit_code = 1;
         return;
     }
+    g_last_exit_code = 0;
     ShellCmdCp(argc, argv);
-    SysUnlink((const U8*)argv[1]);
+    if (g_last_exit_code != 0) return; /* the copy failed: keep the source */
+    if (SysUnlink((const U8*)argv[1]) < 0) {
+        Print("mv: cannot remove '%s'\n", argv[1]);
+        g_last_exit_code = 1;
+    }
 }
 
 /*
@@ -427,6 +463,7 @@ U0 ShellCmdMv(I64 argc, char **argv) {
 U0 ShellCmdKill(I64 argc, char **argv) {
     if (argc < 2) {
         Print("Usage: kill [-sig] <pid>\n");
+        g_last_exit_code = 1;
         return;
     }
     I64 sig = SIGTERM;
@@ -439,6 +476,7 @@ U0 ShellCmdKill(I64 argc, char **argv) {
         I64 pid = atoll(argv[pid_idx]);
         if (SysKill(pid, sig) < 0) {
             Print("kill: (%lld) - No such process\n", (long long)pid);
+            g_last_exit_code = 1;
         }
     }
 }
@@ -1392,7 +1430,7 @@ static const char *s_known_builtins[] = {
     "ps", "kill", "uname", "uptime", "whoami", "dmesg", "god", "grep",
     "head", "tail", "wc", "stat", "chmod", "chown", "date", "find",
     "sort", "uniq", "tee", "seq", "ln", "readlink", "df", "du", "diff",
-    "hexdump", "cal", "sleep", "exit", "export", "env", "printenv",
+    "hexdump", "cal", "sleep", "exit", "export", "unset", "env", "printenv",
     "source", ".", "alias", "unalias", "history", "jobs", "fg", "bg",
     "sysctl", "tar", "ping", "netstat", "cron", "crontab", "doldoc",
     "holyless", "bible", "godpassage", "goddoodle", "redsea", "peek",
@@ -2538,11 +2576,7 @@ U0 ShellCmdExport(I64 argc, char **argv) {
         if (eq) {
             *eq = '\0';
             char *k = argv[i];
-            char *v = eq + 1;
-            if (v[0] == '$') {
-                const char *exp = ShellGetEnv(v + 1);
-                if (exp) v = (char*)exp;
-            }
+            char *v = eq + 1; /* already expanded by the shell */
             ShellSetEnv(k, v);
         } else {
             ShellSetEnv(argv[i], "");
@@ -2555,7 +2589,16 @@ U0 ShellCmdExport(I64 argc, char **argv) {
  * Built-in Command: env / printenv
  */
 U0 ShellCmdEnv(I64 argc, char **argv) {
-    (U0)argc; (U0)argv;
+    if (argc > 1 && strcmp(argv[0], "printenv") == 0) {
+        /* printenv NAME...: each value; status 1 if any is unset */
+        g_last_exit_code = 0;
+        for (I64 i = 1; i < argc; ++i) {
+            const char *val = ShellGetEnv(argv[i]);
+            if (val) ShellPrintOut("%s\n", val);
+            else g_last_exit_code = 1;
+        }
+        return;
+    }
     for (I64 i = 0; i < g_env_count; ++i) {
         ShellPrintOut("%s=%s\n", g_env_vars[i].key, g_env_vars[i].val);
     }
@@ -3594,6 +3637,7 @@ U0 ShellCmdHelp(I64 argc, char **argv) {
     Print("  \033[92mln [-s] <tgt> <lnk>\033[0m Create hard or symbolic link\n");
     Print("  \033[92mreadlink <link>\033[0m     Print value of a symbolic link\n");
     Print("  \033[92mexport [K=V] / env\033[0m  Set or print environment variables\n");
+    Print("  \033[92mK=V / unset K\033[0m       Set or remove a shell variable\n");
     Print("  \033[92msource <script.sh>\033[0m  Execute shell commands from a script\n");
     Print("  \033[92mrun <script.HC>\033[0m     Execute a HolyC script with in-kernel JIT\n");
     Print("  \033[92mbeep [freq] [ms]\033[0m    Simulate PC Speaker terminal audio\n");
@@ -3654,6 +3698,7 @@ U0 ShellCmdHelp(I64 argc, char **argv) {
 I64 ShellExecuteCommand(I64 argc, char **argv) {
     if (argc == 0) return 0;
     const char *cmd = argv[0];
+    g_last_exit_code = 0; /* a built-in that reports no failure succeeded */
 
     if (strcmp(cmd, "ls") == 0)          ShellCmdLs(argc, argv);
     else if (strcmp(cmd, "cat") == 0)    ShellCmdCat(argc, argv);
@@ -3694,6 +3739,9 @@ I64 ShellExecuteCommand(I64 argc, char **argv) {
     else if (strcmp(cmd, "ln") == 0)     ShellCmdLn(argc, argv);
     else if (strcmp(cmd, "readlink") == 0) ShellCmdReadlink(argc, argv);
     else if (strcmp(cmd, "export") == 0) ShellCmdExport(argc, argv);
+    else if (strcmp(cmd, "unset") == 0) {
+        for (I64 i = 1; i < argc; ++i) ShellUnsetEnv(argv[i]);
+    }
     else if (strcmp(cmd, "env") == 0 || strcmp(cmd, "printenv") == 0) ShellCmdEnv(argc, argv);
     else if (strcmp(cmd, "source") == 0 || strcmp(cmd, ".") == 0) ShellCmdSource(argc, argv);
     else if (strcmp(cmd, "run") == 0)    ShellCmdRun(argc, argv);
@@ -3803,38 +3851,427 @@ I64 ShellExecuteCommand(I64 argc, char **argv) {
             return 127;
         }
     }
+    return g_last_exit_code;
+}
+
+/*
+ * The first occurrence of `needle` in `s` that is outside quotes, $(...), ${...} and `...`, or NULL.
+ * Used to find the shell's operators (; && || & | < >) without splitting quoted text or substitutions.
+ */
+static char *ShellFindUnquoted(char *s, const char *needle) {
+    size_t nlen = strlen(needle);
+    char quote = 0;
+    I64 depth = 0;
+    Bool in_backtick = FALSE;
+    for (char *p = s; *p; ++p) {
+        if (quote == '\'') {
+            if (*p == '\'') quote = 0;
+            continue;
+        }
+        if (*p == '\\' && p[1]) {
+            ++p;
+            continue;
+        }
+        if (in_backtick) {
+            if (*p == '`') in_backtick = FALSE;
+            continue;
+        }
+        if (*p == '`') {
+            in_backtick = TRUE;
+            continue;
+        }
+        if (*p == '$' && (p[1] == '(' || p[1] == '{')) {
+            depth++;
+            ++p;
+            continue;
+        }
+        if (quote == '"') {
+            if (*p == '"') quote = 0;
+            else if (depth > 0 && (*p == ')' || *p == '}')) depth--;
+            continue;
+        }
+        if (*p == '\'' || *p == '"') {
+            quote = *p;
+            continue;
+        }
+        if (depth > 0) {
+            if (*p == '(' || *p == '{') depth++;
+            else if (*p == ')' || *p == '}') depth--;
+            continue;
+        }
+        if (strncmp(p, needle, nlen) == 0) return p;
+    }
+    return NULL;
+}
+
+static U0 ShellExpandString(const char *in, char *out, I64 cap);
+
+/* The ')' that closes a '(' whose contents start at `s`, skipping quoted text, or NULL if it is never closed. */
+static const char *ShellMatchParen(const char *s) {
+    I64 depth = 1;
+    char quote = 0;
+    for (const char *p = s; *p; ++p) {
+        if (quote) {
+            if (*p == quote) quote = 0;
+            else if (quote == '"' && *p == '\\' && p[1]) ++p;
+            continue;
+        }
+        if (*p == '\\' && p[1]) {
+            ++p;
+            continue;
+        }
+        if (*p == '\'' || *p == '"') quote = *p;
+        else if (*p == '(') depth++;
+        else if (*p == ')' && --depth == 0) return p;
+    }
+    return NULL;
+}
+
+/* ---------------- Arithmetic expansion: $(( expression )) ---------------- */
+
+class CArith {
+    const char *s;
+    Bool failed;
+    I64 skip;          /* > 0 while evaluating the side of && or || whose value is not needed */
+    char msg[64];
+};
+
+enum {
+    ARITH_NONE = 0, ARITH_OR, ARITH_AND, ARITH_BOR, ARITH_BXOR, ARITH_BAND, ARITH_EQ, ARITH_NE,
+    ARITH_LT, ARITH_LE, ARITH_GT, ARITH_GE, ARITH_SHL, ARITH_SHR, ARITH_ADD, ARITH_SUB,
+    ARITH_MUL, ARITH_DIV, ARITH_MOD
+};
+
+static I64 ArithFail(CArith *a, const char *msg) {
+    if (!a->failed) {
+        a->failed = TRUE;
+        snprintf(a->msg, sizeof(a->msg), "%s", msg);
+    }
     return 0;
 }
 
-static U0 ShellExpandToken(const char *token, char *out, size_t out_len) {
-    if (!token || !out || out_len == 0) return;
-    size_t oi = 0;
-    out[0] = '\0';
+static U0 ArithSkipSpace(CArith *a) {
+    while (*a->s && isspace((unsigned char)*a->s)) a->s++;
+}
 
-    for (size_t i = 0; token[i] && oi < out_len - 1; ) {
-        if (token[i] == '$' && (isalnum((unsigned char)token[i + 1]) || token[i + 1] == '_' || token[i + 1] == '?')) {
-            i++;
-            char var_name[64];
-            int vi = 0;
-            if (token[i] == '?') {
-                var_name[vi++] = token[i++];
-            } else {
-                while (token[i] && (isalnum((unsigned char)token[i]) || token[i] == '_') && vi < 63) {
-                    var_name[vi++] = token[i++];
-                }
-            }
-            var_name[vi] = '\0';
-            const char *val = ShellGetEnv(var_name);
-            if (val) {
-                while (*val && oi < out_len - 1) {
-                    out[oi++] = *val++;
-                }
-            }
-        } else {
-            out[oi++] = token[i++];
+/* The binary operator at `s`, its precedence (higher binds tighter) and its length; ARITH_NONE if there is none. */
+static I64 ArithOperator(const char *s, I64 *prec, I64 *len) {
+    static const struct { const char *text; I64 op; I64 prec; } ops[] = {
+        { "||", ARITH_OR, 1 }, { "&&", ARITH_AND, 2 }, { "==", ARITH_EQ, 6 }, { "!=", ARITH_NE, 6 },
+        { "<=", ARITH_LE, 7 }, { ">=", ARITH_GE, 7 }, { "<<", ARITH_SHL, 8 }, { ">>", ARITH_SHR, 8 },
+        { "|", ARITH_BOR, 3 }, { "^", ARITH_BXOR, 4 }, { "&", ARITH_BAND, 5 }, { "<", ARITH_LT, 7 },
+        { ">", ARITH_GT, 7 }, { "+", ARITH_ADD, 9 }, { "-", ARITH_SUB, 9 }, { "*", ARITH_MUL, 10 },
+        { "/", ARITH_DIV, 10 }, { "%", ARITH_MOD, 10 },
+    };
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
+        size_t n = strlen(ops[i].text);
+        if (strncmp(s, ops[i].text, n) == 0) {
+            *prec = ops[i].prec;
+            *len = (I64)n;
+            return ops[i].op;
         }
     }
+    return ARITH_NONE;
+}
+
+static I64 ArithExpr(CArith *a, I64 min_prec);
+
+static I64 ArithPrimary(CArith *a) {
+    ArithSkipSpace(a);
+    char c = *a->s;
+    if (c == '(') {
+        a->s++;
+        I64 v = ArithExpr(a, 1);
+        ArithSkipSpace(a);
+        if (*a->s != ')') return ArithFail(a, "missing ')'");
+        a->s++;
+        return v;
+    }
+    if (c == '-') { a->s++; return (I64)(0ULL - (U64)ArithPrimary(a)); }
+    if (c == '+') { a->s++; return ArithPrimary(a); }
+    if (c == '!') { a->s++; return ArithPrimary(a) == 0; }
+    if (c == '~') { a->s++; return ~ArithPrimary(a); }
+    if (isdigit((unsigned char)c)) {
+        char *end = NULL;
+        errno = 0;
+        U64 v = strtoull(a->s, &end, 0);
+        if (errno == ERANGE) return ArithFail(a, "number too large");
+        if (isalnum((unsigned char)*end) || *end == '_') return ArithFail(a, "invalid number");
+        a->s = end;
+        return (I64)v;
+    }
+    if (c == '$' || isalpha((unsigned char)c) || c == '_') {
+        if (c == '$') a->s++;
+        char name[64];
+        I64 n = 0;
+        while ((isalnum((unsigned char)*a->s) || *a->s == '_') && n < 63) name[n++] = *a->s++;
+        name[n] = '\0';
+        if (n == 0) return ArithFail(a, "syntax error");
+        const char *val = ShellGetEnv(name);
+        if (!val || !*val) return 0;
+        char *end = NULL;
+        errno = 0;
+        I64 v = strtoll(val, &end, 10);
+        while (*end && isspace((unsigned char)*end)) end++;
+        if (errno == ERANGE || *end || end == val) return ArithFail(a, "variable is not a number");
+        return v;
+    }
+    return ArithFail(a, "syntax error");
+}
+
+static I64 ArithApply(CArith *a, I64 op, I64 l, I64 r) {
+    U64 ul = (U64)l, ur = (U64)r;
+    switch (op) {
+        case ARITH_OR:   return l || r;
+        case ARITH_AND:  return l && r;
+        case ARITH_BOR:  return l | r;
+        case ARITH_BXOR: return l ^ r;
+        case ARITH_BAND: return l & r;
+        case ARITH_EQ:   return l == r;
+        case ARITH_NE:   return l != r;
+        case ARITH_LT:   return l < r;
+        case ARITH_LE:   return l <= r;
+        case ARITH_GT:   return l > r;
+        case ARITH_GE:   return l >= r;
+        case ARITH_SHL:  return (I64)(ul << (ur & 63));
+        case ARITH_SHR:  return l >> (ur & 63);
+        case ARITH_ADD:  return (I64)(ul + ur);
+        case ARITH_SUB:  return (I64)(ul - ur);
+        case ARITH_MUL:  return (I64)(ul * ur);
+        case ARITH_DIV:
+        case ARITH_MOD:
+            if (r == 0) return a->skip ? 0 : ArithFail(a, "division by zero");
+            if (l == INT64_MIN && r == -1) return op == ARITH_DIV ? INT64_MIN : 0;
+            return op == ARITH_DIV ? l / r : l % r;
+        default:
+            return ArithFail(a, "syntax error");
+    }
+}
+
+static I64 ArithExpr(CArith *a, I64 min_prec) {
+    I64 lhs = ArithPrimary(a);
+    while (!a->failed) {
+        ArithSkipSpace(a);
+        I64 prec = 0, len = 0;
+        I64 op = ArithOperator(a->s, &prec, &len);
+        if (op == ARITH_NONE || prec < min_prec) break;
+        a->s += len;
+        /* && and || evaluate their right side only for its syntax when the left side decides the result */
+        Bool decided = (op == ARITH_AND && lhs == 0) || (op == ARITH_OR && lhs != 0);
+        if (decided) a->skip++;
+        I64 rhs = ArithExpr(a, prec + 1);
+        if (decided) a->skip--;
+        lhs = ArithApply(a, op, lhs, rhs);
+    }
+    return lhs;
+}
+
+/* Evaluates `expr` with 64-bit wrapping arithmetic. On failure returns FALSE and puts the reason in `err`. */
+static Bool ShellArith(const char *expr, I64 *out, char *err, size_t err_len) {
+    CArith a;
+    a.s = expr;
+    a.failed = FALSE;
+    a.skip = 0;
+    a.msg[0] = '\0';
+    ArithSkipSpace(&a);
+    I64 v = 0;
+    if (*a.s) {
+        v = ArithExpr(&a, 1);
+        ArithSkipSpace(&a);
+        if (!a.failed && *a.s) ArithFail(&a, "syntax error");
+    }
+    if (a.failed) {
+        snprintf(err, err_len, "%s", a.msg);
+        return FALSE;
+    }
+    *out = v;
+    return TRUE;
+}
+
+/* ---------------- Command substitution: $(command) and `command` ---------------- */
+
+/* Runs `cmd` with its standard output captured into `out`: trailing newlines removed, other newlines as spaces. */
+static U0 ShellCaptureOutput(const char *cmd, char *out, size_t cap) {
+    out[0] = '\0';
+    if (g_subst_depth >= MAX_SUBST_DEPTH) {
+        Print("holysh: command substitution nested too deeply\n");
+        g_expand_failed = TRUE;
+        return;
+    }
+    CTask *t = TaskGetCurrent();
+    if (!t) return;
+    I64 fds[2];
+    if (SysPipe(fds) < 0) {
+        Print("holysh: command substitution: cannot create pipe\n");
+        g_expand_failed = TRUE;
+        return;
+    }
+    char line[512];
+    snprintf(line, sizeof(line), "%s", cmd);
+
+    I64 saved_stdout = t->fd_table[STDOUT_FILENO];
+    t->fd_table[STDOUT_FILENO] = t->fd_table[fds[1]];
+    g_subst_depth++;
+    g_subst_count++;
+    ShellExecuteCommandLine(line);
+    g_subst_depth--;
+    t->fd_table[STDOUT_FILENO] = saved_stdout;
+    SysClose(fds[1]);
+
+    size_t n = 0;
+    while (n + 1 < cap) {
+        I64 r = SysRead(fds[0], (U8*)out + n, (I64)(cap - 1 - n));
+        if (r <= 0) break;
+        n += (size_t)r;
+    }
+    SysClose(fds[0]);
+    out[n] = '\0';
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = '\0';
+    for (size_t i = 0; i < n; ++i) {
+        if (out[i] == '\n' || out[i] == '\r' || out[i] == '\t') out[i] = ' ';
+    }
+}
+
+static U0 ShellAppend(char *buf, I64 *len, I64 cap, const char *text) {
+    while (*text && *len < cap - 1) buf[(*len)++] = *text++;
+    buf[*len] = '\0';
+}
+
+/*
+ * Expands the $-construct or `command` at *pp into buf (length *len, capacity cap) and advances *pp past it.
+ * Handles $NAME, $?, $0-$9, ${NAME}, ${NAME:-word}, ${#NAME}, $((expression)), $(command) and `command`.
+ * Returns FALSE, consuming nothing, when *pp does not start one (a lone '$', or an unclosed construct).
+ */
+static Bool ShellExpandAt(const char **pp, char *buf, I64 *len, I64 cap) {
+    const char *p = *pp;
+    if (*p == '`') {
+        const char *close = strchr(p + 1, '`');
+        if (!close) return FALSE;
+        char cmd[512];
+        I64 n = (I64)(close - (p + 1));
+        if (n > (I64)sizeof(cmd) - 1) n = sizeof(cmd) - 1;
+        memcpy(cmd, p + 1, (size_t)n);
+        cmd[n] = '\0';
+        char result[1024];
+        ShellCaptureOutput(cmd, result, sizeof(result));
+        ShellAppend(buf, len, cap, result);
+        *pp = close + 1;
+        return TRUE;
+    }
+    if (*p != '$') return FALSE;
+
+    if (p[1] == '(') {
+        const char *close = ShellMatchParen(p + 2);
+        if (!close) return FALSE;
+        const char *inner = p + 2;
+        I64 n = (I64)(close - inner);
+        if (p[2] == '(' && n >= 2 && inner[n - 1] == ')') {
+            /* $(( expression )) */
+            char expr[512];
+            I64 en = n - 2;
+            if (en > (I64)sizeof(expr) - 1) en = sizeof(expr) - 1;
+            memcpy(expr, inner + 1, (size_t)en);
+            expr[en] = '\0';
+            I64 v = 0;
+            char err[64];
+            if (ShellArith(expr, &v, err, sizeof(err))) {
+                char num[32];
+                snprintf(num, sizeof(num), "%lld", (long long)v);
+                ShellAppend(buf, len, cap, num);
+            } else {
+                Print("holysh: $((%s)): %s\n", expr, err);
+                g_expand_failed = TRUE;
+            }
+        } else {
+            char cmd[512];
+            if (n > (I64)sizeof(cmd) - 1) n = sizeof(cmd) - 1;
+            memcpy(cmd, inner, (size_t)n);
+            cmd[n] = '\0';
+            char result[1024];
+            ShellCaptureOutput(cmd, result, sizeof(result));
+            ShellAppend(buf, len, cap, result);
+        }
+        *pp = close + 1;
+        return TRUE;
+    }
+
+    if (p[1] == '{') {
+        const char *close = strchr(p + 2, '}');
+        if (!close) return FALSE;
+        char body[256];
+        I64 n = (I64)(close - (p + 2));
+        if (n > (I64)sizeof(body) - 1) n = sizeof(body) - 1;
+        memcpy(body, p + 2, (size_t)n);
+        body[n] = '\0';
+        if (body[0] == '#') {
+            const char *val = ShellGetEnv(body + 1);
+            char num[32];
+            snprintf(num, sizeof(num), "%zu", val ? strlen(val) : (size_t)0);
+            ShellAppend(buf, len, cap, num);
+        } else {
+            char *dflt = strstr(body, ":-");
+            if (dflt) *dflt = '\0';
+            const char *val = ShellGetEnv(body);
+            if ((!val || !*val) && dflt) {
+                char word[256];
+                ShellExpandString(dflt + 2, word, sizeof(word));
+                ShellAppend(buf, len, cap, word);
+            } else if (val) {
+                ShellAppend(buf, len, cap, val);
+            }
+        }
+        *pp = close + 1;
+        return TRUE;
+    }
+
+    char name[64];
+    I64 ni = 0;
+    const char *q = p + 1;
+    if (*q == '?' || isdigit((unsigned char)*q)) {
+        name[ni++] = *q++;
+    } else if (isalpha((unsigned char)*q) || *q == '_') {
+        while ((isalnum((unsigned char)*q) || *q == '_') && ni < 63) name[ni++] = *q++;
+    } else {
+        return FALSE;
+    }
+    name[ni] = '\0';
+    const char *val = ShellGetEnv(name);
+    if (val) ShellAppend(buf, len, cap, val);
+    *pp = q;
+    return TRUE;
+}
+
+/*
+ * Expands `in` into `out`: removes quotes, expands $-constructs and `command` outside single quotes, and keeps
+ * whitespace (used for the word list of `for`, and for ${NAME:-word}).
+ */
+static U0 ShellExpandString(const char *in, char *out, I64 cap) {
+    I64 oi = 0;
+    char quote = 0;
+    const char *p = in;
+    out[0] = '\0';
+    while (*p) {
+        if (quote != '\'' && *p == '\\' && (p[1] == '$' || p[1] == '`' || p[1] == '"' || p[1] == '\\')) {
+            p++;
+            if (oi < cap - 1) out[oi++] = *p;
+            p++;
+            continue;
+        }
+        if (!quote && (*p == '\'' || *p == '"')) { quote = *p++; continue; }
+        if (quote && *p == quote) { quote = 0; p++; continue; }
+        if (quote != '\'' && (*p == '$' || *p == '`') && ShellExpandAt(&p, out, &oi, cap)) continue;
+        if (oi < cap - 1) out[oi++] = *p;
+        p++;
+    }
     out[oi] = '\0';
+}
+
+/* Whether `word` is an assignment NAME=value. */
+static Bool ShellIsAssignment(const char *word) {
+    if (!(isalpha((unsigned char)word[0]) || word[0] == '_')) return FALSE;
+    const char *p = word + 1;
+    while (isalnum((unsigned char)*p) || *p == '_') p++;
+    return *p == '=';
 }
 
 /*
@@ -3853,8 +4290,8 @@ I64 ShellExecutePipeline(char *cmdline) {
         cmdline[clen - 1] = '\0';
     }
 
-    /* Check for pipe '|' */
-    char *pipe_pos = strchr(cmdline, '|');
+    /* Check for pipe '|' (outside quotes and substitutions) */
+    char *pipe_pos = ShellFindUnquoted(cmdline, "|");
     if (pipe_pos) {
         *pipe_pos = '\0';
         char *cmd1_str = cmdline;
@@ -3880,12 +4317,12 @@ I64 ShellExecutePipeline(char *cmdline) {
         /* Redirect stdin to pipe read end */
         t->fd_table[STDOUT_FILENO] = saved_stdout;
         t->fd_table[STDIN_FILENO]  = t->fd_table[pipe_fds[0]];
-        ShellExecutePipeline(cmd2_str);
+        I64 last_res = ShellExecutePipeline(cmd2_str);
         SysClose(pipe_fds[0]);
 
         /* Restore stdin */
         t->fd_table[STDIN_FILENO]  = saved_stdin;
-        return 0;
+        return last_res; /* a pipeline's status is its last command's */
     }
 
     CTask *t = TaskGetCurrent();
@@ -3898,8 +4335,8 @@ I64 ShellExecutePipeline(char *cmdline) {
     char out_file[MAX_PATH_LEN] = "";
     Bool is_append = FALSE;
 
-    char *rin = strchr(cmdline, '<');
-    char *rout = strchr(cmdline, '>');
+    char *rin = ShellFindUnquoted(cmdline, "<");
+    char *rout = ShellFindUnquoted(cmdline, ">");
 
     if (rout) {
         char *pout = rout;
@@ -3955,56 +4392,113 @@ I64 ShellExecutePipeline(char *cmdline) {
         }
     }
 
-    /* Tokenize command arguments (quote-aware) */
-    static char s_expanded_tokens[MAX_ARGS][256];
+    /*
+     * Split into words. Single quotes keep text literal; double quotes keep spaces but expand $ and `;
+     * unquoted $-constructs and `command` expand in place. A word that came only from an unquoted expansion
+     * which produced nothing is dropped, as in POSIX shells. The words live on this call's stack, because a
+     * command substitution runs a nested pipeline while this one is still being split.
+     */
+    char words[MAX_ARGS][256];
     char *argv[MAX_ARGS];
     I64 argc = 0;
-    char *p = cmdline;
+    I64 subst_before = g_subst_count;
+    g_expand_failed = FALSE;
+    const char *p = cmdline;
     while (*p && argc < MAX_ARGS - 1) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (!*p) break;
 
-        char token_buf[256];
-        I64 ti = 0;
-        Bool has_dollar = FALSE;
+        char *w = words[argc];
+        I64 wi = 0;
+        I64 cap = (I64)sizeof(words[argc]);
+        Bool quoted = FALSE;
+        Bool expanded = FALSE;
+        w[0] = '\0';
 
-        while (*p && !isspace((unsigned char)*p) && ti < (I64)sizeof(token_buf) - 1) {
+        while (*p && !isspace((unsigned char)*p)) {
             if (*p == '\'') {
+                quoted = TRUE;
                 p++;
-                while (*p && *p != '\'' && ti < (I64)sizeof(token_buf) - 1) {
-                    token_buf[ti++] = *p++;
+                while (*p && *p != '\'') {
+                    if (wi < cap - 1) w[wi++] = *p;
+                    p++;
                 }
                 if (*p == '\'') p++;
             } else if (*p == '"') {
+                quoted = TRUE;
                 p++;
-                while (*p && *p != '"' && ti < (I64)sizeof(token_buf) - 1) {
-                    if (*p == '$') has_dollar = TRUE;
-                    token_buf[ti++] = *p++;
+                while (*p && *p != '"') {
+                    if (*p == '\\' && (p[1] == '$' || p[1] == '`' || p[1] == '"' || p[1] == '\\')) {
+                        p++;
+                        if (wi < cap - 1) w[wi++] = *p;
+                        p++;
+                        continue;
+                    }
+                    if ((*p == '$' || *p == '`') && ShellExpandAt(&p, w, &wi, cap)) {
+                        expanded = TRUE;
+                        continue;
+                    }
+                    if (wi < cap - 1) w[wi++] = *p;
+                    p++;
                 }
                 if (*p == '"') p++;
+            } else if (*p == '\\' && (p[1] == '$' || p[1] == '`')) {
+                p++;
+                if (wi < cap - 1) w[wi++] = *p;
+                p++;
+            } else if ((*p == '$' || *p == '`') && ShellExpandAt(&p, w, &wi, cap)) {
+                expanded = TRUE;
             } else {
-                if (*p == '$') has_dollar = TRUE;
-                token_buf[ti++] = *p++;
+                if (wi < cap - 1) w[wi++] = *p;
+                p++;
             }
+            w[wi] = '\0';
         }
-        token_buf[ti] = '\0';
-
-        if (has_dollar) {
-            ShellExpandToken(token_buf, s_expanded_tokens[argc], sizeof(s_expanded_tokens[argc]));
-            argv[argc] = s_expanded_tokens[argc];
-            argc++;
-        } else {
-            strncpy(s_expanded_tokens[argc], token_buf, sizeof(s_expanded_tokens[argc]) - 1);
-            s_expanded_tokens[argc][sizeof(s_expanded_tokens[argc]) - 1] = '\0';
-            argv[argc] = s_expanded_tokens[argc];
-            argc++;
-        }
+        w[wi] = '\0';
+        if (wi == 0 && expanded && !quoted) continue;
+        argv[argc++] = w;
     }
     argv[argc] = NULL;
 
+    if (g_expand_failed) {
+        /* The expansion already said what went wrong; do not run the command. */
+        g_expand_failed = FALSE;
+        argc = 0;
+        g_last_exit_code = 1;
+    }
+
+    /* Leading NAME=value words: alone they set shell variables; before a command, only for that command. */
+    I64 n_assign = 0;
+    while (n_assign < argc && ShellIsAssignment(argv[n_assign])) n_assign++;
+    char saved_vals[MAX_ARGS][MAX_PATH_LEN];
+    Bool had_val[MAX_ARGS];
+    I64 res_assign = -1;
+    if (n_assign > 0 && n_assign == argc) {
+        for (I64 i = 0; i < n_assign; ++i) {
+            char *eq = strchr(argv[i], '=');
+            *eq = '\0';
+            ShellSetEnv(argv[i], eq + 1);
+        }
+        if (g_subst_count == subst_before) g_last_exit_code = 0; /* else keep the substitution's status */
+        res_assign = g_last_exit_code;
+        argc = 0;
+    } else if (n_assign > 0) {
+        for (I64 i = 0; i < n_assign; ++i) {
+            char *eq = strchr(argv[i], '=');
+            *eq = '\0';
+            const char *old = ShellGetEnv(argv[i]);
+            had_val[i] = old != NULL;
+            snprintf(saved_vals[i], sizeof(saved_vals[i]), "%s", old ? old : "");
+            ShellSetEnv(argv[i], eq + 1);
+        }
+    }
+    char **cmd_argv = argv + n_assign;
+    I64 cmd_argc = argc - n_assign;
+    if (cmd_argc < 0) cmd_argc = 0;
+
     I64 res = 0;
-    if (argc > 0) {
-        const char *alias_val = ShellGetAlias(argv[0]);
+    if (cmd_argc > 0) {
+        const char *alias_val = ShellGetAlias(cmd_argv[0]);
         if (alias_val && *alias_val) {
             char abuf[256];
             strncpy(abuf, alias_val, sizeof(abuf) - 1);
@@ -4016,8 +4510,8 @@ I64 ShellExecutePipeline(char *cmdline) {
                 new_argv[new_argc++] = at;
                 at = strtok_r(NULL, " \t", &asave);
             }
-            for (I64 a = 1; a < argc && new_argc < MAX_ARGS - 1; ++a) {
-                new_argv[new_argc++] = argv[a];
+            for (I64 a = 1; a < cmd_argc && new_argc < MAX_ARGS - 1; ++a) {
+                new_argv[new_argc++] = cmd_argv[a];
             }
             new_argv[new_argc] = NULL;
 
@@ -4035,17 +4529,26 @@ I64 ShellExecutePipeline(char *cmdline) {
             }
         } else {
             if (is_bg) {
-                I64 child_pid = TaskSpawn((const U8*)argv[0], NULL, NULL, t ? t->pid : 0);
+                I64 child_pid = TaskSpawn((const U8*)cmd_argv[0], NULL, NULL, t ? t->pid : 0);
                 if (child_pid > 0) {
                     I64 jid = JobAdd(child_pid, cmdline);
                     ShellPrintOut("[%lld] %lld\n", (long long)jid, (long long)child_pid);
-                    res = ShellExecuteCommand(argc, argv);
+                    res = ShellExecuteCommand(cmd_argc, cmd_argv);
                     CJob *jb = JobGet(jid);
                     if (jb) jb->status = JOB_DONE;
                 }
             } else {
-                res = ShellExecuteCommand(argc, argv);
+                res = ShellExecuteCommand(cmd_argc, cmd_argv);
             }
+        }
+    }
+    if (res_assign >= 0) res = res_assign;
+
+    /* Undo assignments that applied to this command only */
+    if (n_assign > 0 && cmd_argc > 0) {
+        for (I64 i = n_assign - 1; i >= 0; --i) {
+            if (had_val[i]) ShellSetEnv(argv[i], saved_vals[i]);
+            else ShellUnsetEnv(argv[i]);
         }
     }
 
@@ -4066,6 +4569,14 @@ I64 ShellExecutePipeline(char *cmdline) {
 /*
  * Execute logical line with && and ||
  */
+/* Runs the body of a for/while/if, which may hold several commands separated by ';'. */
+static I64 ShellRunBody(char *body) {
+    g_compound_depth++;
+    I64 r = ShellExecuteCommandLine(body);
+    g_compound_depth--;
+    return r;
+}
+
 I64 ShellRunLogicalLine(char *line) {
     while (*line && isspace((unsigned char)*line)) line++;
     if (!*line) return 0;
@@ -4091,7 +4602,7 @@ I64 ShellRunLogicalLine(char *line) {
         }
     }
 
-    TermAddHistory(line);
+    if (g_subst_depth == 0 && g_compound_depth == 0) TermAddHistory(line);
 
     /* Scripting: for <var> in <items...>; do <cmds>; done */
     if (strncmp(line, "for ", 4) == 0) {
@@ -4108,11 +4619,13 @@ I64 ShellRunLogicalLine(char *line) {
             var_name[vlen] = '\0';
             while (vlen > 0 && isspace((unsigned char)var_name[vlen - 1])) var_name[--vlen] = '\0';
 
-            char items_str[512];
+            char items_raw[512];
             size_t ilen = p_do - (p_in + 4);
             if (ilen > 511) ilen = 511;
-            strncpy(items_str, p_in + 4, ilen);
-            items_str[ilen] = '\0';
+            strncpy(items_raw, p_in + 4, ilen);
+            items_raw[ilen] = '\0';
+            char items_str[1024];
+            ShellExpandString(items_raw, items_str, sizeof(items_str));
 
             char body[512];
             char *body_start = p_do + (*p_do == ';' ? 5 : 4);
@@ -4129,7 +4642,7 @@ I64 ShellRunLogicalLine(char *line) {
                 char body_copy[512];
                 strncpy(body_copy, body, sizeof(body_copy) - 1);
                 body_copy[sizeof(body_copy) - 1] = '\0';
-                last_res = ShellRunLogicalLine(body_copy);
+                last_res = ShellRunBody(body_copy);
                 if (last_res == -999) return -999;
                 item = strtok_r(NULL, " \t\r\n", &saveptr);
             }
@@ -4178,10 +4691,11 @@ I64 ShellRunLogicalLine(char *line) {
 
             I64 c_res = ShellRunLogicalLine(cond);
             if (c_res == 0) {
-                return ShellRunLogicalLine(then_part);
+                return ShellRunBody(then_part);
             } else if (else_part[0] != '\0') {
-                return ShellRunLogicalLine(else_part);
+                return ShellRunBody(else_part);
             }
+            g_last_exit_code = 0; /* a false condition with no else is not a failure */
             return 0;
         }
     }
@@ -4217,9 +4731,10 @@ I64 ShellRunLogicalLine(char *line) {
                 char body_copy[512];
                 strncpy(body_copy, body, sizeof(body_copy) - 1);
                 body_copy[sizeof(body_copy) - 1] = '\0';
-                last_res = ShellRunLogicalLine(body_copy);
+                last_res = ShellRunBody(body_copy);
                 if (last_res == -999) return -999;
             }
+            g_last_exit_code = last_res; /* the loop's status is its body's, not the final false condition's */
             return last_res;
         }
     }
@@ -4230,27 +4745,24 @@ I64 ShellRunLogicalLine(char *line) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (!*p) break;
 
-        /* Check for single '&' background separator (not '&&') */
+        /* Check for single '&' background separator (not '&&', not part of a redirection like 2>&1) */
         char *single_amp = NULL;
         char *scan = p;
-        while (*scan) {
-            if (*scan == '&') {
-                if (*(scan + 1) == '&') {
-                    scan += 2;
-                    continue;
-                }
-                if (scan > p && *(scan - 1) == '&') {
-                    scan++;
-                    continue;
-                }
-                single_amp = scan;
-                break;
+        while ((scan = ShellFindUnquoted(scan, "&")) != NULL) {
+            if (*(scan + 1) == '&') {
+                scan += 2;
+                continue;
             }
-            scan++;
+            if ((scan > p && (*(scan - 1) == '>' || *(scan - 1) == '<')) || *(scan + 1) == '>') {
+                scan++;
+                continue;
+            }
+            single_amp = scan;
+            break;
         }
 
-        char *cand_and = strstr(p, "&&");
-        char *cand_or  = strstr(p, "||");
+        char *cand_and = ShellFindUnquoted(p, "&&");
+        char *cand_or  = ShellFindUnquoted(p, "||");
         char *next_op = NULL;
         Bool is_and = FALSE;
 
@@ -4281,11 +4793,11 @@ I64 ShellRunLogicalLine(char *line) {
             if (last_res == -999) return -999;
 
             if (is_and && last_res != 0) {
-                char *skip_or = strstr(p, "||");
+                char *skip_or = ShellFindUnquoted(p, "||");
                 if (skip_or) p = skip_or + 2;
                 else break;
             } else if (!is_and && last_res == 0) {
-                char *skip_and = strstr(p, "&&");
+                char *skip_and = ShellFindUnquoted(p, "&&");
                 if (skip_and) p = skip_and + 2;
                 else break;
             }
@@ -4417,21 +4929,8 @@ I64 ShellExecuteCommandLine(char *line) {
             }
         }
 
-        /* Normal command up to unquoted semicolon */
-        char *semi = NULL;
-        char quote_ch = 0;
-        for (char *sp = curr; *sp; ++sp) {
-            if (quote_ch) {
-                if (*sp == quote_ch && (sp == curr || *(sp - 1) != '\\')) {
-                    quote_ch = 0;
-                }
-            } else if (*sp == '\'' || *sp == '"') {
-                quote_ch = *sp;
-            } else if (*sp == ';') {
-                semi = sp;
-                break;
-            }
-        }
+        /* Normal command up to the first semicolon outside quotes and substitutions */
+        char *semi = ShellFindUnquoted(curr, ";");
         if (semi) {
             *semi = '\0';
             last_res = ShellRunLogicalLine(curr);
