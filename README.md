@@ -90,7 +90,8 @@ The operating system runs directly inside any standard terminal (macOS Terminal,
 * **Text Streaming & Transformation Suite (`cut`, `tr`, `sed`, `paste`, `fold`, `nl`, `xxd`)**: POSIX text pipeline transformations, character translation, regular pattern substitution, column merging, line folding, line numbering, and canonical hex dumping.
 * **Kernel Module Subsystem (`lsmod`, `insmod`, `rmmod`, `/proc/modules`)**: Microkernel dynamic module loading, registration, dependency tracking, and live unloading.
 * **Virtual Memory & IPC Diagnostics (`vmstat`, `/proc/vmstat`, `ulimit`, `pstree`, `ipcs`)**: Page cache diagnostics, process hierarchy visualizer, resource limits, and shared memory / semaphore facility inspection.
-* **Scripting Loops & Conditionals**: Shell script control flow supporting `for var in ...; do ... done`, `if cond; then ... else ... fi`, `while ...; do ... done`, and the `test` / `[` `]` evaluation utility.
+* **Scripting Loops & Conditionals**: Shell script control flow supporting `for var in ...; do ... done`, `if cond; then ... elif ...; else ... fi`, `while`/`until ...; do ... done`, `case WORD in PATTERN) ...;; esac`, `break`, `continue`, nested to any depth, and the `test` / `[` `]` evaluation utility.
+* **Shell Language**: variables (`NAME=value`, `unset`, `${NAME:-word}`, `${#NAME}`), arithmetic `$(( ))`, command substitution `$(...)` and `` `...` ``, functions (`name() { ...; }` with `$1`..`$9`, `$#`, `$@`, `return`), quoting that protects operators, real exit statuses (`$?`, `&&`, `||`, `holy_unix -c`), and redirection of standard output, input and error (`>`, `>>`, `<`, `2>`, `2>&1`, `&>`, `>&2`). Scripts and `source` may spread blocks over several lines.
 * **System Introspection & Execution Timing (`which`, `type`, `hostname`, `sync`, `who`, `w`, `time`)**: Builtin/alias command locator, dynamic hostname configuration, VFS buffer synchronization, logged-in session monitor, and sub-millisecond execution timing.
 * **POSIX Manual Pages (`/usr/share/man`, `man`, `apropos`, `whatis`)**: Complete on-line manual pages for all 75+ commands and system calls.
 * **HTTP Network Client (`curl` / `fetch`)**: Query HTTP servers, inspect headers (`-i`), view headers only (`-I`), download files directly to VFS (`-o`).
@@ -154,7 +155,7 @@ holynix/
 │       ├── Shell.HC             # Unix terminal shell (holysh) & 80+ builtins
 │       └── Kernel.HC            # Master kernel boot sequence & 45 in-kernel tests
 └── tests/
-    ├── test_linux_kernel.c      # Linux/POSIX compliance TDD test suite (216 tests)
+    ├── test_linux_kernel.c      # Linux/POSIX compliance TDD test suite (358 tests)
     └── run_tests.sh             # Automated end-to-end verification script
 ```
 
@@ -174,7 +175,7 @@ make
 
 ### 3. Run Automated Tests
 ```bash
-# Run in-kernel tests (55/55) + Linux POSIX compliance TDD test suite (270/270)
+# Run in-kernel tests (55/55) + Linux POSIX compliance TDD test suite (358/358)
 make test
 
 # Or run the complete automated end-to-end verification script:
@@ -200,7 +201,7 @@ To run commands non-interactively in batch mode:
 
 HolyNix is verified on every commit across a **4-runner CI matrix** on GitHub Actions:
 
-| Runner OS | Compiler | In-Kernel (55/55) | POSIX TDD (270/270) | End-to-End Suite |
+| Runner OS | Compiler | In-Kernel (55/55) | POSIX TDD (358/358) | End-to-End Suite |
 | :--- | :---: | :---: | :---: | :---: |
 | **Ubuntu Linux** (`ubuntu-latest`) | `gcc` | **PASS** | **PASS** | **PASS** |
 | **Ubuntu Linux** (`ubuntu-latest`) | `clang` | **PASS** | **PASS** | **PASS** |
@@ -211,7 +212,7 @@ HolyNix is verified on every commit across a **4-runner CI matrix** on GitHub Ac
 
 ## Test-Driven Development (TDD) Compliance Matrix
 
-HolyNix incorporates 18 comprehensive TDD suites verifying 270 compliance assertions:
+HolyNix incorporates 22 comprehensive TDD suites verifying 358 compliance assertions:
 
 | Suite | Category | Verifications | Status |
 | :---: | :--- | :--- | :---: |
@@ -233,6 +234,10 @@ HolyNix incorporates 18 comprehensive TDD suites verifying 270 compliance assert
 | **16**| **HolyC Parser & x86-64 Disassembler** | `--eval` operator precedence, bitwise/hex/binary literals, safe div-by-zero, `for`/`while`/`if`/`else`, `asm` register arithmetic & stack, `disasm --hex`, `disasm --json` | **100% PASS** |
 | **17**| **HolyC Compiler Toolchain** | `./tools/holyc --version`, `--ast --json` translation unit telemetry, `--check` C11 type verification, hostile lexical error rejection | **100% PASS** |
 | **18**| **JSON Introspection & DolDoc Modes** | `--version`, `--bench --json`, `uname --json`, `ps --json`, `lsmod --json`, `vmstat --json`, `linecnt --json`, `hcbench --json`, `doldoc --strip`, `doldoc --json`, unclosed tag detection | **100% PASS** |
+| **19**| **Shell Expansion & Exit Status** | `NAME=value`, `unset`, `${...}`, `$(( ))` precedence/overflow/division by zero, `$(...)` and backticks, quoted operators, failing built-ins and `&&`, pipeline and `-c` status, `mv` source safety | **100% PASS** |
+| **20**| **Redirection** | `2>file`, `2>/dev/null`, `2>&1` into pipes, `&>`, `>&2`, `<` with `>`, unopenable files, missing file names | **100% PASS** |
+| **21**| **Control Flow** | nested `for`/`while`/`if`, `elif`, `until`, `break`, `continue`, unclosed and empty blocks, multi-line scripts via `source` | **100% PASS** |
+| **22**| **Functions & case** | `name() { }`, `function name { }`, `$1`..`$9` `$#` `$@`, `return N`, recursion limit, `case` patterns `* ? [a-z] [!x] \|`, nested `case` | **100% PASS** |
 
 ---
 
@@ -273,9 +278,13 @@ HolyNix incorporates 18 comprehensive TDD suites verifying 270 compliance assert
 | | `diff <file1> <file2>`| Compares two files line by line |
 | | `xxd [-p] [file]` | Canonical 16-byte hex and ASCII dump |
 | **Scripting & Control** | `test <expr>` / `[ <expr> ]` | Evaluates file types (`-f`, `-d`, `-e`), strings (`-z`, `-n`, `=`), numbers (`-eq`, `-lt`) |
-| | `for var in ...; do ... done` | Shell loop iterating over items |
-| | `if cond; then ... [else ...] fi` | Conditional branch execution |
-| | `while cond; do ... done` | Conditional loop execution |
+| | `for var in ...; do ... done` | Shell loop iterating over items (`$(...)` and `$VAR` lists are expanded) |
+| | `if cond; then ... [elif ...] [else ...] fi` | Conditional branch execution |
+| | `while` / `until cond; do ... done` | Conditional loop execution; `break` and `continue` |
+| | `case WORD in PAT\|PAT) ...;; esac` | Pattern matching with `*`, `?`, `[a-z]`, `[!x]` |
+| | `name() { ...; }` | Defines a function; `$1`..`$9`, `$#`, `$@`, `return [N]` |
+| | `NAME=value` / `unset NAME` | Sets (or, before a command, sets for that command) and removes shell variables |
+| | `$(( ))`, `$(...)`, `${NAME:-word}` | Arithmetic, command substitution and parameter expansion |
 | **Multi-User Security** | `id [user]` | Prints real and effective user ID, group ID, and groups |
 | | `whoami` | Prints the active username (`root`, `terry`, `god`) |
 | | `groups [user]` | Lists group memberships |
