@@ -35,6 +35,21 @@ static I64 g_subst_depth = 0;
 static I64 g_subst_count = 0;
 /* Set when an expansion fails (bad arithmetic, nesting too deep); the command is then not run. */
 static Bool g_expand_failed = FALSE;
+/*
+ * Where the console stream (Print: messages and diagnostics, the shell's standard error) goes while a command
+ * runs with 2> redirection: ERR_TERMINAL (unchanged), ERR_TO_FD (a task file descriptor) or ERR_TO_STDOUT (2>&1).
+ */
+#define ERR_TERMINAL  0
+#define ERR_TO_FD     1
+#define ERR_TO_STDOUT 2
+static I64 g_err_mode = ERR_TERMINAL;
+static I64 g_err_fd = -1;
+
+static U0 ShellErrHook(const char *text, I64 len) {
+    if (g_err_mode == ERR_TO_FD && g_err_fd >= 0) SysWrite(g_err_fd, (const U8*)text, len);
+    else if (g_err_mode == ERR_TO_STDOUT) SysWrite(STDOUT_FILENO, (const U8*)text, len);
+}
+
 /* Depth of for/while/if bodies being run; their commands are not added to the history again. */
 static I64 g_compound_depth = 0;
 
@@ -4331,47 +4346,95 @@ I64 ShellExecutePipeline(char *cmdline) {
     I64 redir_fd = -1;
     I64 redir_in_fd = -1;
 
+    /*
+     * Redirections, anywhere in the command: [n]<file, [n]>file, [n]>>file, n>&m and &>file, where n is 0, 1
+     * or 2 written right before the operator. Each one is cut out of the command line, so a 2 in "2>err" is
+     * never passed to the command as an argument.
+     */
     char in_file[MAX_PATH_LEN] = "";
     char out_file[MAX_PATH_LEN] = "";
+    char err_file[MAX_PATH_LEN] = "";
     Bool is_append = FALSE;
+    Bool err_append = FALSE;
+    Bool err_to_stdout = FALSE;   /* 2>&1 */
+    Bool out_to_err = FALSE;      /* >&2 */
+    I64 redir_err_fd = -1;
+    Bool redirect_failed = FALSE;
+    for (;;) {
+        char *lt = ShellFindUnquoted(cmdline, "<");
+        char *gt = ShellFindUnquoted(cmdline, ">");
+        char *op = (lt && (!gt || lt < gt)) ? lt : gt;
+        if (!op) break;
+        char opch = *op; /* the operator text is blanked out below */
 
-    char *rin = ShellFindUnquoted(cmdline, "<");
-    char *rout = ShellFindUnquoted(cmdline, ">");
+        /* An fd number (or &) written right before the operator, at the start of a word */
+        char *cut = op;
+        I64 fdn = (*op == '<') ? 0 : 1;
+        Bool both = FALSE;
+        if (op > cmdline && isdigit((unsigned char)op[-1]) && (op - 1 == cmdline || isspace((unsigned char)op[-2]))) {
+            fdn = op[-1] - '0';
+            cut = op - 1;
+        } else if (*op == '>' && op > cmdline && op[-1] == '&' && (op - 1 == cmdline || isspace((unsigned char)op[-2]))) {
+            both = TRUE;
+            cut = op - 1;
+        }
 
-    if (rout) {
-        char *pout = rout;
-        if (*(pout + 1) == '>') {
-            is_append = TRUE;
-            pout += 2;
+        char *q = op + 1;
+        Bool append = FALSE;
+        if (*op == '>' && *q == '>') {
+            append = TRUE;
+            q++;
+        }
+        Bool dup = FALSE;
+        I64 dup_to = -1;
+        if (*q == '&' && isdigit((unsigned char)q[1])) {
+            dup = TRUE;
+            dup_to = q[1] - '0';
+            q += 2;
+        }
+        char target[MAX_PATH_LEN] = "";
+        if (!dup) {
+            while (*q && isspace((unsigned char)*q)) q++;
+            I64 ti = 0;
+            char quote = 0;
+            while (*q && (quote || (!isspace((unsigned char)*q) && *q != '<' && *q != '>' && *q != ';' && *q != '|'))) {
+                if (!quote && (*q == '\'' || *q == '"')) { quote = *q++; continue; }
+                if (quote && *q == quote) { quote = 0; q++; continue; }
+                if (ti < MAX_PATH_LEN - 1) target[ti++] = *q;
+                q++;
+            }
+            target[ti] = '\0';
+            if (ti == 0) {
+                Print("holysh: syntax error: redirection without a file name\n");
+                g_last_exit_code = 2;
+                return 2;
+            }
+        }
+        for (char *z = cut; z < q; ++z) *z = ' ';
+
+        if (fdn > 2) {
+            Print("holysh: %lld: bad file descriptor\n", (long long)fdn);
+            g_last_exit_code = 1;
+            return 1;
+        }
+        if (opch == '<') {
+            snprintf(in_file, sizeof(in_file), "%s", target);
+        } else if (dup) {
+            if (fdn == 2 && dup_to == 1) err_to_stdout = TRUE;
+            else if (fdn == 1 && dup_to == 2) out_to_err = TRUE;
+        } else if (both) {
+            snprintf(out_file, sizeof(out_file), "%s", target);
+            is_append = append;
+            err_to_stdout = TRUE;
+        } else if (fdn == 2) {
+            snprintf(err_file, sizeof(err_file), "%s", target);
+            err_append = append;
+            err_to_stdout = FALSE;
         } else {
-            pout += 1;
+            snprintf(out_file, sizeof(out_file), "%s", target);
+            is_append = append;
+            out_to_err = FALSE;
         }
-        while (*pout && isspace((unsigned char)*pout)) pout++;
-        I64 idx = 0;
-        while (*pout && !isspace((unsigned char)*pout) && *pout != '<' && idx < MAX_PATH_LEN - 1) {
-            out_file[idx++] = *pout++;
-        }
-        out_file[idx] = '\0';
-    }
-
-    if (rin) {
-        char *pin = rin + 1;
-        while (*pin && isspace((unsigned char)*pin)) pin++;
-        I64 idx = 0;
-        while (*pin && !isspace((unsigned char)*pin) && *pin != '>' && idx < MAX_PATH_LEN - 1) {
-            in_file[idx++] = *pin++;
-        }
-        in_file[idx] = '\0';
-    }
-
-    /* Cut cmdline at the first redirection symbol */
-    if (rin && rout) {
-        if (rin < rout) *rin = '\0';
-        else *rout = '\0';
-    } else if (rin) {
-        *rin = '\0';
-    } else if (rout) {
-        *rout = '\0';
     }
 
     if (in_file[0] != '\0') {
@@ -4380,7 +4443,7 @@ I64 ShellExecutePipeline(char *cmdline) {
             t->fd_table[STDIN_FILENO] = t->fd_table[redir_in_fd];
         } else {
             Print("holysh: cannot open input file '%s'\n", in_file);
-            g_last_exit_code = 1;
+            redirect_failed = TRUE;
         }
     }
 
@@ -4389,7 +4452,38 @@ I64 ShellExecutePipeline(char *cmdline) {
         redir_fd = SysOpen((const U8*)out_file, flags);
         if (redir_fd >= 0 && t) {
             t->fd_table[STDOUT_FILENO] = t->fd_table[redir_fd];
+        } else {
+            Print("holysh: cannot open output file '%s'\n", out_file);
+            redirect_failed = TRUE;
         }
+    }
+
+    if (err_file[0] != '\0') {
+        I64 flags = O_CREAT | O_WRONLY | (err_append ? O_APPEND : O_TRUNC);
+        redir_err_fd = SysOpen((const U8*)err_file, flags);
+        if (redir_err_fd < 0) {
+            Print("holysh: cannot open output file '%s'\n", err_file);
+            redirect_failed = TRUE;
+        }
+    }
+
+    /* >&2: standard output goes where the console stream goes (a 2> file, else the terminal) */
+    if (out_to_err && t) {
+        t->fd_table[STDOUT_FILENO] = redir_err_fd >= 0 ? t->fd_table[redir_err_fd] : t->fd_table[STDERR_FILENO];
+    }
+
+    /* Route Print for this command; the previous routing comes back afterwards (nested pipelines, $(...)) */
+    U0 (*saved_hook)(const char *, I64) = g_print_hook;
+    I64 saved_err_mode = g_err_mode;
+    I64 saved_err_fd = g_err_fd;
+    if (redir_err_fd >= 0) {
+        g_err_mode = ERR_TO_FD;
+        g_err_fd = redir_err_fd;
+        g_print_hook = ShellErrHook;
+    } else if (err_to_stdout) {
+        g_err_mode = ERR_TO_STDOUT;
+        g_err_fd = -1;
+        g_print_hook = ShellErrHook;
     }
 
     /*
@@ -4460,8 +4554,8 @@ I64 ShellExecutePipeline(char *cmdline) {
     }
     argv[argc] = NULL;
 
-    if (g_expand_failed) {
-        /* The expansion already said what went wrong; do not run the command. */
+    if (g_expand_failed || redirect_failed) {
+        /* The expansion or redirection already said what went wrong; do not run the command. */
         g_expand_failed = FALSE;
         argc = 0;
         g_last_exit_code = 1;
@@ -4552,8 +4646,12 @@ I64 ShellExecutePipeline(char *cmdline) {
         }
     }
 
-    /* Restore stdout if redirected */
-    if (out_file[0] != '\0' && t) {
+    /* Restore the console stream and stdout if redirected */
+    g_print_hook = saved_hook;
+    g_err_mode = saved_err_mode;
+    g_err_fd = saved_err_fd;
+    if (redir_err_fd >= 0) SysClose(redir_err_fd);
+    if ((out_file[0] != '\0' || out_to_err) && t) {
         if (redir_fd >= 0) SysClose(redir_fd);
         t->fd_table[STDOUT_FILENO] = saved_stdout;
     }
