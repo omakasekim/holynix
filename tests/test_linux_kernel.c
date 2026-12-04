@@ -1216,6 +1216,47 @@ static void test_shell_control_flow(void) {
     ASSERT_STR_CONTAINS(out, "total=4\nsecond\nstatus=1\n", "a multi-line script with a nested block, continue, and ';' on one line");
 }
 
+/*
+ * ============================================================================
+ * [TDD Suite 22] Shell Functions, return, Positional Parameters & case
+ * ============================================================================
+ */
+static void test_shell_functions_and_case(void) {
+    char out[4096];
+    printf(COLOR_CYAN "\n=== [TDD Suite 22] Functions, return, $1..$9 $# $@, case ===\n" COLOR_RESET);
+
+    ASSERT_OUTPUT("f() { echo in f $1 $2 n=$#; }; f x y; echo after", "in f x y n=2\nafter\n", "name() { } defines a function with $1, $2 and $#");
+    ASSERT_OUTPUT("function g { echo all: $@; }; g a b c", "all: a b c\n", "function name { } and $@");
+    ASSERT_OUTPUT("greet() { echo hello $1; return 3; echo never; }; greet bob; echo rc=$?", "hello bob\nrc=3\n", "return N ends the function with status N");
+    ASSERT_OUTPUT("fact() { if [ $1 -le 1 ]; then echo 1; return; fi; echo $(( $1 * $(fact $(( $1 - 1 ))) )); }; fact 5", "120\n", "recursion through $( ) inside $(( ))");
+    ASSERT_OUTPUT("loop() { for i in 1 2 3; do [ $i -eq 2 ] && return 7; echo $i; done; }; loop; echo rc=$?", "1\nrc=7\n", "return leaves loops inside the function");
+    ASSERT_OUTPUT("x() { echo inner $1; }; echo [$1]; x arg; echo [$1]", "[]\ninner arg\n[]\n", "the caller's parameters come back after a call");
+    ASSERT_OUTPUT("f() { echo one; }; f() { echo two; }; f", "two\n", "redefining a function replaces it");
+    ASSERT_OUTPUT("rec() { rec; }; rec; echo survived", "holysh: rec: maximum function nesting (64) exceeded\nsurvived\n", "runaway recursion is stopped, not a crash");
+    int rc = exec_holy_unix("return 5", out, sizeof(out));
+    ASSERT_TRUE(rc == 1 && strstr(out, "only be used in a function") != NULL, "return outside a function is an error");
+    ASSERT_OUTPUT("for i in 1 2; do f() { break; }; f; echo $i; done", "holysh: break: only meaningful in a for, while or until loop\n1\nholysh: break: only meaningful in a for, while or until loop\n2\n", "break inside a function does not leave the caller's loop");
+
+    ASSERT_OUTPUT("case abc in a*) echo A;; *) echo other;; esac", "A\n", "case with * patterns");
+    ASSERT_OUTPUT("case hello.txt in *.c|*.h) echo C;; *.txt) echo TEXT;; esac", "TEXT\n", "case alternatives with |");
+    ASSERT_OUTPUT("case x in [a-w]) echo low;; [!a-w]) echo high;; esac", "high\n", "case with [a-w] and [!a-w]");
+    ASSERT_OUTPUT("case \"two words\" in \"two words\") echo quoted;; esac", "quoted\n", "case with quoted words");
+    ASSERT_OUTPUT("v=dog; case $v in cat) echo meow;; dog) echo woof; echo wag;; esac", "woof\nwag\n", "case arm with several commands");
+    ASSERT_OUTPUT("case z in a) echo a;; esac; echo rc=$?", "rc=0\n", "no matching arm succeeds");
+    ASSERT_OUTPUT("for w in apple 12; do case $w in [0-9]*) echo num $w;; *) echo word $w;; esac; done", "word apple\nnum 12\n", "case inside a loop");
+    ASSERT_OUTPUT("case abc in (abc) echo paren;; esac", "paren\n", "case pattern with a leading (");
+    ASSERT_OUTPUT("case a in a) case b in b) echo nested;; esac;; *) echo other;; esac", "nested\n", "a case nested in a case arm");
+    ASSERT_OUTPUT("case x in esac; echo rc=$?", "rc=0\n", "an empty case is valid");
+    ASSERT_OUTPUT("f() { return abc; }; f; echo $?", "holysh: return: abc: numeric argument required\n2\n", "return with a non-number is an error");
+    ASSERT_OUTPUT("case aXbXc in a*b*c) echo glob;; esac; case ab in a?c) echo no;; *) echo fallback;; esac", "glob\nfallback\n", "* backtracks and ? needs a character");
+
+    exec_holy_unix("echo 'classify() {' > /tmp/f.sh; echo '  case $1 in' >> /tmp/f.sh; echo '    [0-9]*)' >> /tmp/f.sh; "
+                   "echo '      echo number' >> /tmp/f.sh; echo '      ;;' >> /tmp/f.sh; echo '    *)' >> /tmp/f.sh; "
+                   "echo '      echo other' >> /tmp/f.sh; echo '      ;;' >> /tmp/f.sh; echo '  esac' >> /tmp/f.sh; echo '}' >> /tmp/f.sh; "
+                   "echo 'for f in 42 x; do echo $f is $(classify $f); done' >> /tmp/f.sh; source /tmp/f.sh", out, sizeof(out));
+    ASSERT_STR_CONTAINS(out, "42 is number\nx is other\n", "a multi-line function holding a multi-line case, in a script");
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     printf(COLOR_YELLOW "========================================================\n");
@@ -1243,6 +1284,7 @@ int main(int argc, char **argv) {
     test_shell_expansion_and_status();
     test_shell_redirection();
     test_shell_control_flow();
+    test_shell_functions_and_case();
 
     printf("\n" COLOR_YELLOW "========================================================\n");
     printf("  TDD Test Results: " COLOR_GREEN "%d Passed" COLOR_RESET ", "

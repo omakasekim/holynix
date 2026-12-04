@@ -7,6 +7,7 @@ All notable changes to HolyNix (`holy_unix` and `holyc`) are documented in this 
 ### Added
 - **Shell variables and expansion (`holysh`)**: `NAME=value` (alone, or before a command for that command only), `unset`, `${NAME}`, `${NAME:-word}`, `${#NAME}`, arithmetic expansion `$(( ))` (C precedence, 64-bit wrapping, short-circuit `&&`/`||`, division-by-zero error), and command substitution `$(command)` / `` `command` `` (nested up to 8 levels). `for` word lists are expanded, and `printenv NAME` prints one variable.
 
+- **Functions and case**: `name() { ...; }` and `function name { ...; }` with `$1`-`$9`, `$#`, `$@`/`$*` and `return [N]` (recursion up to 64 deep); `case WORD in PATTERN|PATTERN) ...;; esac` with `*`, `?`, `[a-z]`, `[!x]` patterns. Both may span lines in scripts. `$(( ))` expands `$VAR`, `${...}` and `$(command)` inside the expression first.
 - **Control flow**: `for`, `while` and `if` nest to any depth; `elif`, `until`, `break`, `continue` and `:` are added. Scripts (and `source`) may spread a block over several lines and put several `;`-separated commands on one line. A `while` loop runs up to 1,000,000 iterations, not 100, and says so when it stops; unclosed or empty blocks are syntax errors.
 - **Standard error redirection**: `2>file`, `2>>file`, `2>/dev/null`, `2>&1` (errors join standard output, including into pipes), `&>file` and `>&2`. Redirections may appear anywhere in a command, and several may be combined.
 
