@@ -58,7 +58,7 @@ static int g_tests_failed = 0;
 
 /* Helper: Execute a command in holy_unix and capture stdout & exit code */
 static int exec_holy_unix(const char *cmd, char *out_buf, size_t buf_size) {
-    char escaped[4096];
+    static char escaped[16384];
     size_t ei = 0;
     for (size_t i = 0; cmd[i] && ei + 5 < sizeof(escaped); ++i) {
         if (cmd[i] == '\'') {
@@ -72,7 +72,7 @@ static int exec_holy_unix(const char *cmd, char *out_buf, size_t buf_size) {
     }
     escaped[ei] = '\0';
 
-    char full_cmd[8192];
+    static char full_cmd[16384 + 64];
     snprintf(full_cmd, sizeof(full_cmd), "./bin/holy_unix -c '%s' 2>&1", escaped);
 
     FILE *fp = popen(full_cmd, "r");
@@ -1257,6 +1257,77 @@ static void test_shell_functions_and_case(void) {
     ASSERT_STR_CONTAINS(out, "42 is number\nx is other\n", "a multi-line function holding a multi-line case, in a script");
 }
 
+/*
+ * ============================================================================
+ * [TDD Suite 23] Here-documents, exit status, multi-line -c, block limits
+ * ============================================================================
+ */
+static void test_shell_heredocs_and_exit(void) {
+    char out[4096];
+    printf(COLOR_CYAN "\n=== [TDD Suite 23] Here-documents, exit N, multi-line -c, block limits ===\n" COLOR_RESET);
+
+    ASSERT_OUTPUT("X=world\ncat <<EOF\nhello $X\nsum $((1+2)) and $(echo sub)\nEOF\necho done",
+                  "hello world\nsum 3 and sub\ndone\n", "<<EOF expands $VAR, $(( )) and $( )");
+    ASSERT_OUTPUT("cat <<'EOF'\nliteral $X $(echo no)\nEOF", "literal $X $(echo no)\n", "<<'EOF' keeps the body as written");
+    ASSERT_OUTPUT("cat <<\"EOF\"\nq $HOME\nEOF", "q $HOME\n", "<<\"EOF\" keeps the body as written");
+    ASSERT_OUTPUT("cat <<E\\OF\n$x\nEOF", "$x\n", "a backslash in the delimiter also means a literal body");
+    ASSERT_OUTPUT("cat <<-EOF\n\t\ttabbed\n\tEOF\necho ok", "tabbed\nok\n", "<<-EOF strips leading tabs from the body and the delimiter");
+    ASSERT_OUTPUT("cat <<EOF\nfirst\n\nthird\nEOF", "first\n\nthird\n", "empty lines in the body are kept");
+    ASSERT_OUTPUT("cat <<EOF\ncost: \\$5 and \\\\ and `echo tick`\nEOF", "cost: $5 and \\ and tick\n", "\\$ and \\\\ escape, `cmd` expands");
+    ASSERT_OUTPUT("cat <<EOF | grep b\na\nb\nc\nEOF", "b\n", "a here-document into a pipe");
+    ASSERT_OUTPUT("for i in 1 2; do\ncat <<EOF\npass $i\nEOF\ndone", "pass 1\npass 2\n", "a here-document in a loop is expanded on each pass");
+    ASSERT_OUTPUT("greet() {\ncat <<EOF\nhi $1\nEOF\n}\ngreet bob; greet amy", "hi bob\nhi amy\n", "a here-document inside a function");
+    ASSERT_OUTPUT("cat <<A <<B\nfrom a\nA\nfrom b\nB", "from b\n", "two here-documents on one line: the last one is the input");
+    ASSERT_OUTPUT("v=x; case $v in x) cat <<EOF\nin case\nEOF\n;; esac", "in case\n", "a here-document in a case arm");
+    ASSERT_OUTPUT("cat <<EOF > /tmp/hd.txt\nsaved $((6*7))\nEOF\ncat /tmp/hd.txt", "saved 42\n", "a here-document with an output redirection");
+    ASSERT_OUTPUT("cat <<EOF\nno end", "holysh: warning: here-document delimited by end of file (wanted 'EOF')\nno end\n",
+                  "a missing delimiter warns and uses what was read");
+    ASSERT_OUTPUT("cat <<EOF", "holysh: warning: here-document delimited by end of file (wanted 'EOF')\n", "a bare cat <<EOF gives an empty body and the warning");
+    ASSERT_OUTPUT("cat <<EOF\nx\nEOF\ncat /tmp/.holysh-heredoc-1", "x\ncat: /tmp/.holysh-heredoc-1: No such file or directory\n",
+                  "the temporary file is removed after the command");
+    int rc = exec_holy_unix("cat <<\nx", out, sizeof(out));
+    ASSERT_TRUE(rc == 2 && strstr(out, "needs a delimiter word") != NULL, "<< without a delimiter word is a syntax error");
+    rc = exec_holy_unix("cat <<<word", out, sizeof(out));
+    ASSERT_TRUE(rc == 2 && strstr(out, "here-strings (<<<) are not supported") != NULL, "<<< says here-strings are not supported");
+    ASSERT_OUTPUT("echo \"a << b\"; echo $((1<<3))", "a << b\n8\n", "quoted << and << in arithmetic are not here-documents");
+
+    {
+        /* A body over 4096 characters is an error, and none of its lines run as commands */
+        char cmd[8000];
+        size_t n = (size_t)snprintf(cmd, sizeof(cmd), "cat <<EOF\n");
+        for (int i = 0; i < 700; ++i) n += (size_t)snprintf(cmd + n, sizeof(cmd) - n, "echo R\n");
+        snprintf(cmd + n, sizeof(cmd) - n, "EOF\necho after");
+        rc = exec_holy_unix(cmd, out, sizeof(out));
+        ASSERT_TRUE(rc == 2 && strcmp(out, "holysh: here-document: longer than 4096 characters\n") == 0,
+                    "an over-long here-document is an error and its lines never run");
+    }
+    {
+        /* A loop body longer than its buffer is an error, not cut short and partly run */
+        char cmd[2048];
+        size_t n = (size_t)snprintf(cmd, sizeof(cmd), "for i in 1; do echo ");
+        for (int i = 0; i < 1100; ++i) cmd[n++] = 'x';
+        snprintf(cmd + n, sizeof(cmd) - n, "; echo after; done");
+        rc = exec_holy_unix(cmd, out, sizeof(out));
+        ASSERT_TRUE(rc == 2 && strcmp(out, "holysh: syntax error: a command block is longer than 1023 characters\n") == 0,
+                    "an over-long loop body is reported, not truncated");
+    }
+
+    rc = exec_holy_unix("echo two; exit 3; echo never", out, sizeof(out));
+    ASSERT_TRUE(rc == 3 && strcmp(out, "two\n") == 0, "exit 3 ends the shell with status 3");
+    rc = exec_holy_unix("false; exit", out, sizeof(out));
+    ASSERT_TRUE(rc == 1, "exit without a number keeps the last command's status");
+    rc = exec_holy_unix("exit abc", out, sizeof(out));
+    ASSERT_TRUE(rc == 2 && strstr(out, "numeric argument required") != NULL, "exit with a non-number is an error with status 2");
+    rc = exec_holy_unix("exit 300", out, sizeof(out));
+    ASSERT_TRUE(rc == 44, "exit status is taken modulo 256");
+    rc = exec_holy_unix("f() { exit 5; }; f; echo no", out, sizeof(out));
+    ASSERT_TRUE(rc == 5 && out[0] == '\0', "exit inside a function ends the shell");
+    ASSERT_OUTPUT("echo one\necho two\nfor i in a b\ndo echo $i\ndone", "one\ntwo\na\nb\n", "-c runs several lines, including a multi-line loop");
+    ASSERT_OUTPUT("echo \"a\nb\"; echo 'c\n\nd'", "a\nb\nc\n\nd\n", "a quoted string keeps the newlines inside it");
+    ASSERT_OUTPUT("v=$(echo a\necho b); echo \"[$v]\"", "[a b]\n", "a $( ) spanning lines runs every line");
+    ASSERT_OUTPUT("echo $(cat <<EOF\nx y\nEOF\n)", "x y\n", "a here-document inside $( )");
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     printf(COLOR_YELLOW "========================================================\n");
@@ -1285,6 +1356,7 @@ int main(int argc, char **argv) {
     test_shell_redirection();
     test_shell_control_flow();
     test_shell_functions_and_case();
+    test_shell_heredocs_and_exit();
 
     printf("\n" COLOR_YELLOW "========================================================\n");
     printf("  TDD Test Results: " COLOR_GREEN "%d Passed" COLOR_RESET ", "

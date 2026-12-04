@@ -3755,6 +3755,25 @@ I64 ShellExecuteCommand(I64 argc, char **argv) {
         if (strcmp(g_funcs[i].name, cmd) == 0) return ShellCallFunction(i, argc, argv);
     }
 
+    if (strcmp(cmd, "exit") == 0) {
+        /* exit [n]: the shell's status is n, or the last command's status when n is left out (as in sh) */
+        if (argc > 1) {
+            const char *a = argv[1];
+            Bool numeric = *a != '\0';
+            for (const char *c = (*a == '-' || *a == '+') ? a + 1 : a; *c; ++c) {
+                if (!isdigit((unsigned char)*c)) numeric = FALSE;
+            }
+            if ((*a == '-' || *a == '+') && a[1] == '\0') numeric = FALSE;
+            if (!numeric) {
+                Print("holysh: exit: %s: numeric argument required\n", a);
+                g_last_exit_code = 2;
+            } else {
+                g_last_exit_code = (I64)(strtoll(a, NULL, 10) & 0xff);
+            }
+        }
+        return SHELL_EXIT;
+    }
+
     g_last_exit_code = 0; /* a built-in that reports no failure succeeded */
 
     if (strcmp(cmd, "ls") == 0)          ShellCmdLs(argc, argv);
@@ -3899,7 +3918,7 @@ I64 ShellExecuteCommand(I64 argc, char **argv) {
             return 0;
         }
         return cmd[0] == 'b' ? SHELL_BREAK : SHELL_CONTINUE;
-    } else if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "reboot") == 0 || strcmp(cmd, "halt") == 0) {
+    } else if (strcmp(cmd, "reboot") == 0 || strcmp(cmd, "halt") == 0) {
         return SHELL_EXIT; /* Signal to exit shell loop */
     } else {
         /* Check if argv[0] is a HolyC script in VFS */
@@ -4171,12 +4190,19 @@ static U0 ShellCaptureOutput(const char *cmd, char *out, size_t cap) {
     }
     char line[512];
     snprintf(line, sizeof(line), "%s", cmd);
+    /* A substitution written over several lines (one holding a here-document, say) runs like a script */
+    char *script = strchr(cmd, '\n') ? HolyCStrDup(cmd) : NULL;
 
     I64 saved_stdout = t->fd_table[STDOUT_FILENO];
     t->fd_table[STDOUT_FILENO] = t->fd_table[fds[1]];
     g_subst_depth++;
     g_subst_count++;
-    ShellExecuteCommandLine(line);
+    if (script) {
+        ShellRunScriptText(script, "$(...)");
+        Free(script);
+    } else {
+        ShellExecuteCommandLine(line);
+    }
     g_subst_depth--;
     t->fd_table[STDOUT_FILENO] = saved_stdout;
     SysClose(fds[1]);
@@ -4331,6 +4357,93 @@ static U0 ShellExpandString(const char *in, char *out, I64 cap) {
         p++;
     }
     out[oi] = '\0';
+}
+
+/*
+ * ---------- Here-documents ----------
+ * In a script, with -c, or at the prompt, a line such as  cat <<EOF  takes the lines after it, up to a line that
+ * holds just EOF, as the command's standard input. When the text is read, each body is moved into the command
+ * line itself as  <<#E<hex digits>  (expanded every time the command runs: $NAME, ${...}, $(command),
+ * $((expression)), `command`) or  <<#L<hex digits>  (used as written, for a quoted delimiter such as <<'EOF').
+ * Hex digits hold no quotes, operators or keywords, so a body passes unchanged through the parsing of loops,
+ * ifs, case and functions, and a body inside a loop is expanded again on each pass, as in sh.
+ */
+#define HEREDOC_MAX 4096            /* bytes of one body as written */
+#define HEREDOC_EXPANDED_MAX 16384  /* bytes of one body after expansion */
+
+static Bool ShellIsHexDigit(char c) {
+    return isdigit((unsigned char)c) || (c >= 'a' && c <= 'f');
+}
+
+static I64 ShellHexValue(char c) {
+    return isdigit((unsigned char)c) ? c - '0' : c - 'a' + 10;
+}
+
+/*
+ * Expands a here-document body: $-constructs and `command` are replaced; \$ \` and \\ stand for the character;
+ * a backslash before a newline joins the lines; quotes are ordinary characters. Returns FALSE if the result
+ * does not fit in `out`.
+ */
+static Bool ShellExpandHeredoc(const char *in, char *out, I64 cap) {
+    I64 oi = 0;
+    const char *p = in;
+    out[0] = '\0';
+    while (*p) {
+        if (*p == '\\' && (p[1] == '$' || p[1] == '`' || p[1] == '\\')) {
+            if (oi >= cap - 1) return FALSE;
+            out[oi++] = p[1];
+            p += 2;
+            continue;
+        }
+        if (*p == '\\' && p[1] == '\n') {
+            p += 2;
+            continue;
+        }
+        if ((*p == '$' || *p == '`') && ShellExpandAt(&p, out, &oi, cap)) {
+            if (oi >= cap - 1) return FALSE;
+            continue;
+        }
+        if (oi >= cap - 1) return FALSE;
+        out[oi++] = *p++;
+    }
+    out[oi] = '\0';
+    return TRUE;
+}
+
+/*
+ * Writes the here-document encoded at `hex` (mode 'E' expands it, 'L' keeps it as written; `len` hex digits)
+ * to a new temporary file and puts its path in `path`. Returns FALSE after reporting the problem.
+ */
+static Bool ShellMaterializeHeredoc(char mode, const char *hex, I64 len, char *path, I64 path_cap) {
+    static I64 serial = 0;
+    char *body = (char*)MAlloc(len / 2 + 1);
+    for (I64 i = 0; i + 1 < len; i += 2) body[i / 2] = (char)(ShellHexValue(hex[i]) * 16 + ShellHexValue(hex[i + 1]));
+    body[len / 2] = '\0';
+    const char *text = body;
+    char *expanded = NULL;
+    if (mode == 'E') {
+        expanded = (char*)MAlloc(HEREDOC_EXPANDED_MAX);
+        if (!ShellExpandHeredoc(body, expanded, HEREDOC_EXPANDED_MAX)) {
+            Print("holysh: here-document: longer than %d characters once expanded\n", HEREDOC_EXPANDED_MAX - 1);
+            Free(expanded);
+            Free(body);
+            return FALSE;
+        }
+        text = expanded;
+    }
+    snprintf(path, (size_t)path_cap, "/tmp/.holysh-heredoc-%lld", (long long)++serial);
+    I64 fd = SysOpen((const U8*)path, O_CREAT | O_WRONLY | O_TRUNC);
+    Bool ok = fd >= 0;
+    if (ok) {
+        I64 n = (I64)strlen(text);
+        ok = n == 0 || SysWrite(fd, (const U8*)text, n) == n;
+        SysClose(fd);
+        if (!ok) SysUnlink((const U8*)path);
+    }
+    if (!ok) Print("holysh: here-document: cannot write a temporary file in /tmp\n");
+    if (expanded) Free(expanded);
+    Free(body);
+    return ok;
 }
 
 /* Whether character `c` matches the pattern element at `p` (?, [set], \x or a literal). Returns the element's
@@ -4567,6 +4680,7 @@ I64 ShellExecutePipeline(char *cmdline) {
     Bool out_to_err = FALSE;      /* >&2 */
     I64 redir_err_fd = -1;
     Bool redirect_failed = FALSE;
+    char heredoc_path[64] = "";   /* the temporary file holding a here-document, removed after the command */
     for (;;) {
         char *lt = ShellFindUnquoted(cmdline, "<");
         char *gt = ShellFindUnquoted(cmdline, ">");
@@ -4584,6 +4698,30 @@ I64 ShellExecutePipeline(char *cmdline) {
         } else if (*op == '>' && op > cmdline && op[-1] == '&' && (op - 1 == cmdline || isspace((unsigned char)op[-2]))) {
             both = TRUE;
             cut = op - 1;
+        }
+
+        /* A here-document, encoded as <<#E<hex> or <<#L<hex> when the text was read (see ShellAttachHeredocs) */
+        if (opch == '<' && op[1] == '<') {
+            if (op[2] != '#' || (op[3] != 'E' && op[3] != 'L') || fdn != 0) {
+                if (op[2] == '<') Print("holysh: syntax error: here-strings (<<<) are not supported; use a here-document or echo ... |\n");
+                else Print("holysh: syntax error: a here-document (<<WORD) needs its lines after the command, in a script, with -c or at the prompt\n");
+                if (heredoc_path[0]) SysUnlink((const U8*)heredoc_path);
+                g_last_exit_code = 2;
+                return 2;
+            }
+            const char *hex = op + 4;
+            I64 hlen = 0;
+            while (ShellIsHexDigit(hex[hlen])) hlen++;
+            if (heredoc_path[0]) SysUnlink((const U8*)heredoc_path); /* only the last one is used, as in sh */
+            heredoc_path[0] = '\0';
+            if (!ShellMaterializeHeredoc(op[3], hex, hlen, heredoc_path, sizeof(heredoc_path))) {
+                heredoc_path[0] = '\0';
+                redirect_failed = TRUE;
+            } else {
+                snprintf(in_file, sizeof(in_file), "%s", heredoc_path);
+            }
+            for (char *z = cut; z < hex + hlen; ++z) *z = ' ';
+            continue;
         }
 
         char *q = op + 1;
@@ -4613,6 +4751,7 @@ I64 ShellExecutePipeline(char *cmdline) {
             target[ti] = '\0';
             if (ti == 0) {
                 Print("holysh: syntax error: redirection without a file name\n");
+                if (heredoc_path[0]) SysUnlink((const U8*)heredoc_path);
                 g_last_exit_code = 2;
                 return 2;
             }
@@ -4621,6 +4760,7 @@ I64 ShellExecutePipeline(char *cmdline) {
 
         if (fdn > 2) {
             Print("holysh: %lld: bad file descriptor\n", (long long)fdn);
+            if (heredoc_path[0]) SysUnlink((const U8*)heredoc_path);
             g_last_exit_code = 1;
             return 1;
         }
@@ -4867,6 +5007,7 @@ I64 ShellExecutePipeline(char *cmdline) {
         if (redir_in_fd >= 0) SysClose(redir_in_fd);
         t->fd_table[STDIN_FILENO] = saved_stdin;
     }
+    if (heredoc_path[0]) SysUnlink((const U8*)heredoc_path);
 
     return res;
 }
@@ -4993,14 +5134,28 @@ static Bool ShellEndsWithContinuation(const char *s) {
     return FALSE;
 }
 
-/* Copies the text from `from` up to `to` into dst, without surrounding whitespace or a trailing ';'. */
-static U0 ShellCopyPart(char *dst, size_t cap, const char *from, const char *to) {
+/*
+ * Copies the text from `from` up to `to` into dst, without surrounding whitespace or a trailing ';'. Returns
+ * FALSE, leaving dst empty, when it does not fit: a block cut short would run only part of its commands.
+ */
+static Bool ShellCopyPart(char *dst, size_t cap, const char *from, const char *to) {
     while (from < to && isspace((unsigned char)*from)) from++;
     while (to > from && (isspace((unsigned char)to[-1]) || to[-1] == ';')) to--;
     size_t n = (size_t)(to - from);
-    if (n > cap - 1) n = cap - 1;
+    if (n > cap - 1) {
+        dst[0] = '\0';
+        return FALSE;
+    }
     memcpy(dst, from, n);
     dst[n] = '\0';
+    return TRUE;
+}
+
+/* Reports a block that is too long for its buffer (see ShellCopyPart); returns the status 2. */
+static I64 ShellBlockTooLong(size_t cap) {
+    Print("holysh: syntax error: a command block is longer than %zu characters\n", cap - 1);
+    g_last_exit_code = 2;
+    return 2;
 }
 
 /* Runs the body of a for/while/if, which may hold several commands separated by ';'. */
@@ -5048,11 +5203,11 @@ I64 ShellRunLogicalLine(char *line) {
             return 2;
         }
         char word_raw[256];
-        ShellCopyPart(word_raw, sizeof(word_raw), line + 5, p_in);
+        if (!ShellCopyPart(word_raw, sizeof(word_raw), line + 5, p_in)) return ShellBlockTooLong(sizeof(word_raw));
         char word[1024];
         ShellExpandString(word_raw, word, sizeof(word));
         char arms[2048];
-        ShellCopyPart(arms, sizeof(arms), p_in + 4, p_esac);
+        if (!ShellCopyPart(arms, sizeof(arms), p_in + 4, p_esac)) return ShellBlockTooLong(sizeof(arms));
 
         char *a = arms;
         while (*a) {
@@ -5096,7 +5251,7 @@ I64 ShellRunLogicalLine(char *line) {
                 char *bar = ShellFindUnquoted(pat, "|");
                 if (bar) *bar = '\0';
                 char pat_raw[256];
-                ShellCopyPart(pat_raw, sizeof(pat_raw), pat, pat + strlen(pat));
+                if (!ShellCopyPart(pat_raw, sizeof(pat_raw), pat, pat + strlen(pat))) return ShellBlockTooLong(sizeof(pat_raw));
                 char pat_exp[1024];
                 ShellExpandString(pat_raw, pat_exp, sizeof(pat_exp));
                 if (ShellGlobMatch(pat_exp, word)) matched = TRUE;
@@ -5104,7 +5259,7 @@ I64 ShellRunLogicalLine(char *line) {
             }
             if (matched) {
                 char cmds[1024];
-                ShellCopyPart(cmds, sizeof(cmds), body, body + strlen(body));
+                if (!ShellCopyPart(cmds, sizeof(cmds), body, body + strlen(body))) return ShellBlockTooLong(sizeof(cmds));
                 if (cmds[0] == '\0') {
                     g_last_exit_code = 0;
                     return 0;
@@ -5124,13 +5279,13 @@ I64 ShellRunLogicalLine(char *line) {
         char *p_done = p_do ? ShellFindKeyword(p_do + 2, "done", FALSE) : NULL;
         if (p_in && p_do && p_done && p_in < p_do) {
             char var_name[64];
-            ShellCopyPart(var_name, sizeof(var_name), line + 4, p_in);
+            if (!ShellCopyPart(var_name, sizeof(var_name), line + 4, p_in)) return ShellBlockTooLong(sizeof(var_name));
             char items_raw[1024];
-            ShellCopyPart(items_raw, sizeof(items_raw), p_in + 4, p_do);
+            if (!ShellCopyPart(items_raw, sizeof(items_raw), p_in + 4, p_do)) return ShellBlockTooLong(sizeof(items_raw));
             char items_str[1024];
             ShellExpandString(items_raw, items_str, sizeof(items_str));
             char body[1024];
-            ShellCopyPart(body, sizeof(body), p_do + 2, p_done);
+            if (!ShellCopyPart(body, sizeof(body), p_do + 2, p_done)) return ShellBlockTooLong(sizeof(body));
             if (var_name[0] == '\0' || body[0] == '\0') {
                 Print("holysh: syntax error: expected 'for NAME in WORDS; do COMMANDS; done'\n");
                 g_last_exit_code = 2;
@@ -5174,18 +5329,18 @@ I64 ShellRunLogicalLine(char *line) {
             char *then_end = p_elif ? p_elif : (p_else ? p_else : p_fi);
 
             char cond[1024];
-            ShellCopyPart(cond, sizeof(cond), line + 3, p_then);
+            if (!ShellCopyPart(cond, sizeof(cond), line + 3, p_then)) return ShellBlockTooLong(sizeof(cond));
             char then_part[1024];
-            ShellCopyPart(then_part, sizeof(then_part), p_then + 4, then_end);
+            if (!ShellCopyPart(then_part, sizeof(then_part), p_then + 4, then_end)) return ShellBlockTooLong(sizeof(then_part));
             char else_part[1024];
             else_part[0] = '\0';
             if (p_elif) {
                 /* "elif C; then X; ... fi" runs as the nested "if C; then X; ... fi" */
                 char rest[1024];
-                ShellCopyPart(rest, sizeof(rest), p_elif + 4, p_fi);
+                if (!ShellCopyPart(rest, sizeof(rest), p_elif + 4, p_fi)) return ShellBlockTooLong(sizeof(rest));
                 snprintf(else_part, sizeof(else_part), "if %s; fi", rest);
             } else if (p_else) {
-                ShellCopyPart(else_part, sizeof(else_part), p_else + 4, p_fi);
+                if (!ShellCopyPart(else_part, sizeof(else_part), p_else + 4, p_fi)) return ShellBlockTooLong(sizeof(else_part));
             }
             if (cond[0] == '\0' || then_part[0] == '\0' || (p_else && else_part[0] == '\0')) {
                 Print("holysh: syntax error: expected 'if COMMANDS; then COMMANDS; fi'\n");
@@ -5215,9 +5370,9 @@ I64 ShellRunLogicalLine(char *line) {
         char *p_done = p_do ? ShellFindKeyword(p_do + 2, "done", FALSE) : NULL;
         if (p_do && p_done) {
             char cond[1024];
-            ShellCopyPart(cond, sizeof(cond), line + 6, p_do);
+            if (!ShellCopyPart(cond, sizeof(cond), line + 6, p_do)) return ShellBlockTooLong(sizeof(cond));
             char body[1024];
-            ShellCopyPart(body, sizeof(body), p_do + 2, p_done);
+            if (!ShellCopyPart(body, sizeof(body), p_do + 2, p_done)) return ShellBlockTooLong(sizeof(body));
             if (cond[0] == '\0' || body[0] == '\0') {
                 Print("holysh: syntax error: expected '%s COMMANDS; do COMMANDS; done'\n", is_until ? "until" : "while");
                 g_last_exit_code = 2;
@@ -5346,6 +5501,212 @@ I64 ShellExecuteScript(const char *path) {
     return ShellRunScriptText(buf, path);
 }
 
+/* Where the lines of a here-document body come from: the rest of a script, or the terminal. */
+typedef struct {
+    /* The next line without its newline, or NULL at the end of the input. The text stays valid until the next call. */
+    char *(*next)(void *ctx);
+    void *ctx;
+} ShellLineSource;
+
+/* A growing heap string for ShellAttachHeredocs. */
+static U0 ShellGrowAppend(char **buf, I64 *len, I64 *cap, const char *text, I64 n) {
+    if (*len + n + 1 > *cap) {
+        I64 ncap = *cap * 2;
+        while (*len + n + 1 > ncap) ncap *= 2;
+        char *grown = (char*)MAlloc(ncap);
+        memcpy(grown, *buf, (size_t)*len);
+        Free(*buf);
+        *buf = grown;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, text, (size_t)n);
+    *len += n;
+    (*buf)[*len] = '\0';
+}
+
+/* The first here-document operator (<<WORD or <<-WORD, not <<< or an already encoded <<#) in `s`, or NULL. */
+static char *ShellFindHeredoc(char *s) {
+    char *p = s;
+    for (;;) {
+        char *op = ShellFindUnquoted(p, "<<");
+        if (!op) return NULL;
+        if (op[2] == '<') {
+            p = op + 3;
+            while (*p == '<') p++;
+            continue;
+        }
+        if (op[2] == '#') {
+            p = op + 3;
+            continue;
+        }
+        return op;
+    }
+}
+
+/*
+ * Moves the bodies of the here-documents in `line` into the line itself (see "Here-documents" above): reads each
+ * body from `src` up to its delimiter line and replaces <<WORD with <<#E<hex> (or <<#L<hex> for a quoted
+ * delimiter). Returns a new heap string for the caller to Free, or NULL after reporting a syntax error; a body
+ * that is too long is still read to its delimiter, so its lines never run as commands.
+ */
+static char *ShellAttachHeredocs(const char *line, ShellLineSource *src) {
+    char *work = HolyCStrDup(line);
+    I64 cap = (I64)strlen(line) + 64, len = 0;
+    char *out = (char*)MAlloc(cap);
+    out[0] = '\0';
+    char *pos = work;
+    for (;;) {
+        char *op = ShellFindHeredoc(pos);
+        if (!op) {
+            ShellGrowAppend(&out, &len, &cap, pos, (I64)strlen(pos));
+            break;
+        }
+        ShellGrowAppend(&out, &len, &cap, pos, (I64)(op - pos));
+        char *q = op + 2;
+        Bool strip_tabs = FALSE;
+        if (*q == '-') {
+            strip_tabs = TRUE;
+            q++;
+        }
+        while (*q == ' ' || *q == '\t') q++;
+        char delim[256];
+        I64 di = 0;
+        Bool literal = FALSE;
+        char quote = 0;
+        Bool delim_too_long = FALSE;
+        while (*q && (quote || (!isspace((unsigned char)*q) && !strchr(";|&<>()", *q)))) {
+            char c;
+            if (!quote && (*q == '\'' || *q == '"')) { quote = *q++; literal = TRUE; continue; }
+            if (quote && *q == quote) { quote = 0; q++; continue; }
+            if (!quote && *q == '\\' && q[1]) { literal = TRUE; c = q[1]; q += 2; }
+            else c = *q++;
+            if (di < (I64)sizeof(delim) - 1) delim[di++] = c;
+            else delim_too_long = TRUE;
+        }
+        delim[di] = '\0';
+        if (quote || di == 0 || delim_too_long) {
+            Print("holysh: syntax error: %s\n", quote ? "unterminated quote in a here-document delimiter"
+                  : di == 0 ? "a here-document (<<) needs a delimiter word"
+                  : "a here-document delimiter is longer than 255 characters");
+            g_last_exit_code = 2;
+            Free(out);
+            Free(work);
+            return NULL;
+        }
+
+        I64 bcap = 256, blen = 0;
+        char *body = (char*)MAlloc(bcap);
+        body[0] = '\0';
+        Bool too_long = FALSE;
+        for (;;) {
+            char *l = src->next(src->ctx);
+            if (!l) {
+                Print("holysh: warning: here-document delimited by end of file (wanted '%s')\n", delim);
+                break;
+            }
+            const char *text = l;
+            if (strip_tabs) while (*text == '\t') text++;
+            if (strcmp(text, delim) == 0) break;
+            I64 n = (I64)strlen(text);
+            if (blen + n + 1 > HEREDOC_MAX) {
+                too_long = TRUE; /* keep reading, so the rest of the body is not run as commands */
+                continue;
+            }
+            ShellGrowAppend(&body, &blen, &bcap, text, n);
+            ShellGrowAppend(&body, &blen, &bcap, "\n", 1);
+        }
+        if (too_long) {
+            Print("holysh: here-document: longer than %d characters\n", HEREDOC_MAX);
+            g_last_exit_code = 2;
+            Free(body);
+            Free(out);
+            Free(work);
+            return NULL;
+        }
+        char enc[5] = { '<', '<', '#', literal ? 'L' : 'E', '\0' };
+        ShellGrowAppend(&out, &len, &cap, enc, 4);
+        static const char digits[] = "0123456789abcdef";
+        for (I64 i = 0; i < blen; ++i) {
+            char pair[2] = { digits[((unsigned char)body[i]) >> 4], digits[((unsigned char)body[i]) & 15] };
+            ShellGrowAppend(&out, &len, &cap, pair, 2);
+        }
+        Free(body);
+        pos = q;
+    }
+    Free(work);
+    return out;
+}
+
+/* Line source over script text: splits on '\n' in place, keeping empty lines and dropping a trailing '\r'. */
+typedef struct {
+    char *cursor;
+} ShellTextLines;
+
+static char *ShellNextTextLine(void *ctx) {
+    ShellTextLines *tl = (ShellTextLines*)ctx;
+    char *p = tl->cursor;
+    if (!p || !*p) return NULL;
+    char *nl = strchr(p, '\n');
+    if (nl) {
+        *nl = '\0';
+        tl->cursor = nl + 1;
+    } else {
+        tl->cursor = p + strlen(p);
+    }
+    size_t n = strlen(p);
+    if (n > 0 && p[n - 1] == '\r') p[n - 1] = '\0';
+    return p;
+}
+
+#define SCRIPT_BLOCK_MAX 16384
+
+/*
+ * Whether `s` ends inside a '...' or "..." string, a $( ... ) or a `...`, so the newline after it belongs to
+ * that text, as in sh. (An unclosed ${ is not continued: it is an error on its own line.)
+ */
+static Bool ShellUnclosedText(const char *s) {
+    char quote = 0;
+    I64 depth = 0;
+    Bool in_backtick = FALSE;
+    for (const char *p = s; *p; ++p) {
+        if (quote == '\'') {
+            if (*p == '\'') quote = 0;
+            continue;
+        }
+        if (*p == '\\' && p[1]) {
+            ++p;
+            continue;
+        }
+        if (in_backtick) {
+            if (*p == '`') in_backtick = FALSE;
+            continue;
+        }
+        if (*p == '`') {
+            in_backtick = TRUE;
+            continue;
+        }
+        if (*p == '$' && p[1] == '(') {
+            depth++;
+            ++p;
+            continue;
+        }
+        if (quote == '"') {
+            if (*p == '"') quote = 0;
+            else if (depth > 0 && *p == ')') depth--;
+            continue;
+        }
+        if (*p == '\'' || *p == '"') {
+            quote = *p;
+            continue;
+        }
+        if (depth > 0) {
+            if (*p == '(') depth++;
+            else if (*p == ')') depth--;
+        }
+    }
+    return quote != 0 || depth > 0 || in_backtick;
+}
+
 /*
  * Runs the shell script text in `buf` (modified in place); `name` is used in messages. Returns the last status.
  */
@@ -5353,42 +5714,75 @@ static I64 ShellRunScriptText(char *buf, const char *name) {
     /*
      * Lines are gathered until every for/while/until/if they open is closed, then run as one command line;
      * lines are joined with "; ", or with a space after do/then/else/elif and operators that continue a line.
+     * A line with a here-document takes its body from the lines that follow.
      */
-    char *saveptr = NULL;
-    char *line = strtok_r(buf, "\r\n", &saveptr);
+    ShellTextLines lines = { buf };
+    ShellLineSource src = { ShellNextTextLine, &lines };
     I64 res = 0;
-    char composite[4096];
+    char *composite = (char*)MAlloc(SCRIPT_BLOCK_MAX);
     composite[0] = '\0';
     Bool overflow = FALSE;
-    const char *prev_line = "";
+    Bool prev_continues = FALSE;
+    char *line;
 
-    while (line) {
+    while ((line = src.next(src.ctx)) != NULL) {
         while (*line && isspace((unsigned char)*line)) line++;
-        if (*line && *line != '#') {
-            size_t clen = strlen(composite);
-            const char *sep = clen == 0 ? "" : (ShellEndsWithContinuation(prev_line) ? " " : "; ");
-            prev_line = line;
-            if (clen + strlen(sep) + strlen(line) + 1 > sizeof(composite)) {
-                overflow = TRUE;
-                break;
+        if (!*line || *line == '#') continue;
+        /* A quoted string, $( ... ) or `...` that spans lines: the newlines are part of it, as in sh */
+        char *joined = NULL;
+        if (ShellUnclosedText(line)) {
+            I64 jcap = (I64)strlen(line) + 64, jlen = 0;
+            joined = (char*)MAlloc(jcap);
+            joined[0] = '\0';
+            ShellGrowAppend(&joined, &jlen, &jcap, line, (I64)strlen(line));
+            char *more;
+            while (ShellUnclosedText(joined) && (more = src.next(src.ctx)) != NULL) {
+                ShellGrowAppend(&joined, &jlen, &jcap, "\n", 1);
+                ShellGrowAppend(&joined, &jlen, &jcap, more, (I64)strlen(more));
             }
-            strcat(composite, sep);
-            strcat(composite, line);
-            if (ShellOpenBlocks(composite) <= 0) {
-                res = ShellExecuteCommandLine(composite);
-                composite[0] = '\0';
-                if (res == SHELL_EXIT) break;
-            }
+            line = joined;
         }
-        line = strtok_r(NULL, "\r\n", &saveptr);
+        char *attached = NULL;
+        if (ShellFindHeredoc(line)) {
+            attached = ShellAttachHeredocs(line, &src);
+            if (joined) Free(joined);
+            joined = NULL;
+            if (!attached) {
+                Free(composite);
+                return 2;
+            }
+            line = attached;
+        }
+        size_t clen = strlen(composite);
+        const char *sep = clen == 0 ? "" : (prev_continues ? " " : "; ");
+        if (clen + strlen(sep) + strlen(line) + 1 > SCRIPT_BLOCK_MAX) {
+            if (attached) Free(attached);
+            if (joined) Free(joined);
+            overflow = TRUE;
+            break;
+        }
+        strcat(composite, sep);
+        strcat(composite, line);
+        prev_continues = ShellEndsWithContinuation(line);
+        if (attached) Free(attached);
+        if (joined) Free(joined);
+        if (ShellOpenBlocks(composite) <= 0) {
+            res = ShellExecuteCommandLine(composite);
+            composite[0] = '\0';
+            if (res == SHELL_EXIT) break;
+        }
     }
     if (overflow) {
-        Print("holysh: %s: a command block is longer than %zu characters\n", name, sizeof(composite) - 1);
+        Print("holysh: %s: a command block is longer than %d characters\n", name, SCRIPT_BLOCK_MAX - 1);
+        Free(composite);
+        g_last_exit_code = 2;
         return 2;
     }
     if (res != SHELL_EXIT && composite[0]) {
         res = ShellExecuteCommandLine(composite); /* an unclosed block: reports the missing done/fi */
     }
+    Free(composite);
+    if (res == SHELL_EXIT) return g_last_exit_code; /* exit [n] already set the status */
     return SHELL_IS_JUMP(res) ? 0 : res;
 }
 
@@ -5416,7 +5810,7 @@ I64 ShellExecuteCommandLine(char *line) {
                 return 2;
             }
             char body[1024];
-            ShellCopyPart(body, sizeof(body), fbody, p_close);
+            if (!ShellCopyPart(body, sizeof(body), fbody, p_close)) return ShellBlockTooLong(sizeof(body));
             if (!ShellDefineFunction(fname, body)) {
                 g_last_exit_code = 1;
                 return 1;
@@ -5476,6 +5870,15 @@ I64 ShellExecuteCommandLine(char *line) {
 /*
  * Main Shell REPL Loop
  */
+/* Line source over the terminal, for a here-document typed at the prompt: each line is read after a "> " prompt. */
+static char *ShellNextTerminalLine(void *ctx) {
+    static U8 more[512];
+    (void)ctx;
+    I64 n = TermReadLine(more, sizeof(more), (const U8*)"> ");
+    if (n < 0) return NULL;
+    return (char*)more;
+}
+
 U0 ShellRun() {
     ShellInitEnv();
     U8 line[512];
@@ -5506,8 +5909,17 @@ U0 ShellRun() {
         }
         if (n == 0) continue;
 
-        I64 r = ShellExecuteCommandLine((char*)line);
-        if (r == -999) {
+        I64 r;
+        if (ShellFindHeredoc((char*)line)) {
+            ShellLineSource src = { ShellNextTerminalLine, NULL };
+            char *attached = ShellAttachHeredocs((const char*)line, &src);
+            if (!attached) continue;
+            r = ShellExecuteCommandLine(attached);
+            Free(attached);
+        } else {
+            r = ShellExecuteCommandLine((char*)line);
+        }
+        if (r == SHELL_EXIT) {
             return;
         }
     }
