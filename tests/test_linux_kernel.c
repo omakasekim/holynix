@@ -1152,6 +1152,33 @@ static void test_shell_expansion_and_status(void) {
     ASSERT_STR_CONTAINS(out, "data", "mv to an impossible destination keeps the source");
 }
 
+/*
+ * ============================================================================
+ * [TDD Suite 20] Redirection: Standard Error, Descriptor Duplication & Input
+ * ============================================================================
+ */
+static void test_shell_redirection(void) {
+    char out[4096];
+    printf(COLOR_CYAN "\n=== [TDD Suite 20] Redirection: stderr, n>&m and input ===\n" COLOR_RESET);
+
+    ASSERT_OUTPUT("cat /nope 2>/tmp/err; echo rc=$?; cat /tmp/err", "rc=1\ncat: /nope: No such file or directory\n", "2>file captures error messages, and the 2 is not an argument");
+    ASSERT_OUTPUT("cat /nope 2>/dev/null; echo rc=$?", "rc=1\n", "2>/dev/null silences errors and keeps the status");
+    ASSERT_OUTPUT("echo hi 2>/dev/null", "hi\n", "2>/dev/null leaves standard output alone");
+    ASSERT_OUTPUT("echo hi 2>&1", "hi\n", "2>&1 does not swallow standard output");
+    exec_holy_unix("echo hi 2>&1; ls /home/terry", out, sizeof(out));
+    ASSERT_STR_NOT_CONTAINS(out, "&1", "2>&1 does not create a file named &1");
+    ASSERT_OUTPUT("cat /nope 2>&1 | grep -c \"No such\"", "1\n", "2>&1 sends errors into a pipe");
+    ASSERT_OUTPUT("cat /nope > /tmp/both 2>&1; echo [$(cat /tmp/both)]", "[cat: /nope: No such file or directory]\n", ">file 2>&1 puts errors in the file");
+    ASSERT_OUTPUT("cat /nope &> /tmp/amp; echo [$(cat /tmp/amp)]", "[cat: /nope: No such file or directory]\n", "&>file captures output and errors");
+    ASSERT_OUTPUT("echo msg >&2 2>/tmp/e2; echo [$(cat /tmp/e2)]", "[msg]\n", ">&2 writes standard output to standard error");
+    ASSERT_OUTPUT("echo one > /tmp/o; echo two >> /tmp/o; cat < /tmp/o; wc -l < /tmp/o", "one\ntwo\n2\n", "< reads a file, > and >> write one");
+    ASSERT_OUTPUT("echo one > /tmp/o; grep one < /tmp/o > /tmp/p; cat /tmp/p", "one\n", "< and > in one command");
+    ASSERT_OUTPUT("cat < /nope; echo rc=$?", "holysh: cannot open input file '/nope'\nrc=1\n", "a missing input file is an error and the command is not run");
+    ASSERT_OUTPUT("echo x >/nonexistent/dir/f; echo rc=$?", "holysh: cannot open output file '/nonexistent/dir/f'\nrc=1\n", "an unwritable output file is an error");
+    ASSERT_TRUE(exec_holy_unix("echo x >", out, sizeof(out)) == 2, "a redirection without a file name is a syntax error");
+    ASSERT_OUTPUT("echo \"a>b\" 'c<d' $((3>2))", "a>b c<d 1\n", "< and > inside quotes and $(( )) are not redirections");
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     printf(COLOR_YELLOW "========================================================\n");
@@ -1177,6 +1204,7 @@ int main(int argc, char **argv) {
     test_holyc_compiler_toolchain();
     test_json_introspection_and_doldoc_modes();
     test_shell_expansion_and_status();
+    test_shell_redirection();
 
     printf("\n" COLOR_YELLOW "========================================================\n");
     printf("  TDD Test Results: " COLOR_GREEN "%d Passed" COLOR_RESET ", "

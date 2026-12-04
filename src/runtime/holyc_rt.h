@@ -283,12 +283,38 @@ static inline U0 SleepMs(I64 ms) {
 /* -------------------------------------------------------------------------
  * Console / Printing
  * ------------------------------------------------------------------------- */
+/*
+ * When set, Print hands its text to this function instead of the terminal. The kernel's shell uses it to
+ * redirect the console stream (messages and diagnostics, its standard error) with 2>file and 2>&1.
+ */
+static U0 (*g_print_hook)(const char *text, I64 len) = NULL;
+
 static inline U0 Print(const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
-    vprintf(fmt, args);
+    if (g_print_hook) {
+        char stack_buf[1024];
+        va_list copy;
+        va_copy(copy, args);
+        int n = vsnprintf(stack_buf, sizeof(stack_buf), fmt, copy);
+        va_end(copy);
+        if (n >= (int)sizeof(stack_buf)) {
+            char *heap_buf = (char *)malloc((size_t)n + 1);
+            if (heap_buf) {
+                vsnprintf(heap_buf, (size_t)n + 1, fmt, args);
+                g_print_hook(heap_buf, n);
+                free(heap_buf);
+            } else {
+                g_print_hook(stack_buf, (I64)sizeof(stack_buf) - 1);
+            }
+        } else if (n > 0) {
+            g_print_hook(stack_buf, n);
+        }
+    } else {
+        vprintf(fmt, args);
+        fflush(stdout);
+    }
     va_end(args);
-    fflush(stdout);
 }
 
 static inline U0 PutChars(I64 ch) {
