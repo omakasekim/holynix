@@ -50,11 +50,23 @@ static U0 ShellErrHook(const char *text, I64 len) {
     else if (g_err_mode == ERR_TO_STDOUT) SysWrite(STDOUT_FILENO, (const U8*)text, len);
 }
 
+/*
+ * Results that unwind through the command runners instead of being exit statuses: exit (leave the shell),
+ * and break / continue (leave or restart the innermost loop).
+ */
+#define SHELL_EXIT     -999
+#define SHELL_BREAK    -998
+#define SHELL_CONTINUE -997
+#define SHELL_IS_JUMP(r) ((r) >= SHELL_EXIT && (r) <= SHELL_CONTINUE)
+/* Number of for/while/until loops being run, so break and continue know whether they are inside one. */
+static I64 g_loop_depth = 0;
+
 /* Depth of for/while/if bodies being run; their commands are not added to the history again. */
 static I64 g_compound_depth = 0;
 
 I64 ShellExecuteCommand(I64 argc, char **argv);
 I64 ShellExecuteCommandLine(char *line);
+static I64 ShellRunScriptText(char *buf, const char *name);
 
 #define MAX_ALIASES 32
 
@@ -1445,7 +1457,7 @@ static const char *s_known_builtins[] = {
     "ps", "kill", "uname", "uptime", "whoami", "dmesg", "god", "grep",
     "head", "tail", "wc", "stat", "chmod", "chown", "date", "find",
     "sort", "uniq", "tee", "seq", "ln", "readlink", "df", "du", "diff",
-    "hexdump", "cal", "sleep", "exit", "export", "unset", "env", "printenv",
+    "hexdump", "cal", "sleep", "exit", "break", "continue", "export", "unset", "env", "printenv",
     "source", ".", "alias", "unalias", "history", "jobs", "fg", "bg",
     "sysctl", "tar", "ping", "netstat", "cron", "crontab", "doldoc",
     "holyless", "bible", "godpassage", "goddoodle", "redsea", "peek",
@@ -1457,7 +1469,7 @@ static const char *s_known_builtins[] = {
     "holyfetch", "neofetch", "play", "music", "juke", "screenshot",
     "fbgrab", "flight", "matrix", "linecnt", "toslinecnt", "hcbench",
     "hostname", "clear", "sync", "who", "w", "nl", "xxd", "time", "godword",
-    "godwords", "which", "whereis", "type", "true", "false", "top", "theme", "help", "ed", "holyc",
+    "godwords", "which", "whereis", "type", "true", ":", "false", "top", "theme", "help", "ed", "holyc",
     "reboot", "halt", "run", "beep", "godsong", "donut", "more", "getgod", NULL
 };
 
@@ -2639,22 +2651,15 @@ U0 ShellCmdSource(I64 argc, char **argv) {
         g_last_exit_code = 1;
         return;
     }
-    char buf[4096];
+    char buf[8192];
     I64 n = SysRead(fd, (U8*)buf, sizeof(buf) - 1);
     SysClose(fd);
     if (n > 0) {
         buf[n] = '\0';
-        char *saveptr = NULL;
-        char *line = strtok_r(buf, "\r\n", &saveptr);
-        while (line) {
-            while (*line && isspace((unsigned char)*line)) line++;
-            if (*line && *line != '#') {
-                ShellRunLogicalLine(line);
-            }
-            line = strtok_r(NULL, "\r\n", &saveptr);
-        }
+        g_last_exit_code = ShellRunScriptText(buf, argv[1]);
+    } else {
+        g_last_exit_code = 0;
     }
-    g_last_exit_code = 0;
 }
 
 /*
@@ -3832,7 +3837,7 @@ I64 ShellExecuteCommand(I64 argc, char **argv) {
     else if (strcmp(cmd, "nl") == 0)     ShellCmdNl(argc, argv);
     else if (strcmp(cmd, "xxd") == 0)    ShellCmdXxd(argc, argv);
     else if (strcmp(cmd, "time") == 0)   ShellCmdTime(argc, argv);
-    else if (strcmp(cmd, "true") == 0)   { g_last_exit_code = 0; return 0; }
+    else if (strcmp(cmd, "true") == 0 || strcmp(cmd, ":") == 0) { g_last_exit_code = 0; return 0; }
     else if (strcmp(cmd, "false") == 0)  { g_last_exit_code = 1; return 1; }
     else if (strcmp(cmd, "top") == 0)    ShellCmdTop(argc, argv);
     else if (strcmp(cmd, "clear") == 0)  { TermClearScreen(); g_last_exit_code = 0; }
@@ -3851,8 +3856,14 @@ I64 ShellExecuteCommand(I64 argc, char **argv) {
         } else {
             HolyCRepl();
         }
+    } else if (strcmp(cmd, "break") == 0 || strcmp(cmd, "continue") == 0) {
+        if (g_loop_depth == 0) {
+            Print("holysh: %s: only meaningful in a for, while or until loop\n", cmd);
+            return 0;
+        }
+        return cmd[0] == 'b' ? SHELL_BREAK : SHELL_CONTINUE;
     } else if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "reboot") == 0 || strcmp(cmd, "halt") == 0) {
-        return -999; /* Signal to exit shell loop */
+        return SHELL_EXIT; /* Signal to exit shell loop */
     } else {
         /* Check if argv[0] is a HolyC script in VFS */
         CTask *t = TaskGetCurrent();
@@ -4667,6 +4678,111 @@ I64 ShellExecutePipeline(char *cmdline) {
 /*
  * Execute logical line with && and ||
  */
+/* A while/until loop stops after this many iterations, so a runaway loop cannot hang the system. */
+#define MAX_LOOP_ITERATIONS 1000000
+
+/*
+ * The first `kw` (do, done, then, elif, else, fi) at command position and nesting depth 0, scanning from `s`, which
+ * points just past an opening for/while/until/if (`after_for` says it was for) or a do/then. Words inside quotes, $(...), ${...} and `...` are skipped, and
+ * nested for/while/until/if blocks are passed over whole, so their own keywords do not count. NULL if none.
+ */
+static char *ShellScanKeywords(char *s, const char *kw, Bool after_for, I64 *depth_out) {
+    I64 depth = 0;
+    /* The word after for is its variable name; after while/until/if/do/then a command starts. */
+    Bool cmd_pos = !after_for;
+    char *p = s;
+    while (*p) {
+        if (isspace((unsigned char)*p)) { p++; continue; }
+        if (*p == ';' || *p == '\n') { cmd_pos = TRUE; p++; continue; }
+        if ((p[0] == '&' && p[1] == '&') || (p[0] == '|' && p[1] == '|')) { cmd_pos = TRUE; p += 2; continue; }
+        if (*p == '|' || *p == '&') { cmd_pos = TRUE; p++; continue; }
+
+        /* One word, with quotes and substitutions inside it */
+        char *w = p;
+        char quote = 0;
+        I64 sub = 0;
+        while (*p) {
+            if (quote) {
+                if (*p == quote) quote = 0;
+                else if (quote == '"' && *p == '\\' && p[1]) p++;
+                p++;
+                continue;
+            }
+            if (*p == '\\' && p[1]) { p += 2; continue; }
+            if (*p == '\'' || *p == '"' || *p == '`') { quote = *p++; continue; }
+            if (*p == '$' && (p[1] == '(' || p[1] == '{')) { sub++; p += 2; continue; }
+            if (sub > 0) {
+                if (*p == '(' || *p == '{') sub++;
+                else if (*p == ')' || *p == '}') sub--;
+                p++;
+                continue;
+            }
+            if (isspace((unsigned char)*p) || *p == ';' || *p == '|' || *p == '&') break;
+            p++;
+        }
+        I64 n = (I64)(p - w);
+        if (!cmd_pos) continue;
+
+        #define WORD_IS(k) (n == (I64)strlen(k) && strncmp(w, (k), (size_t)n) == 0)
+        if (WORD_IS("for")) {
+            depth++;
+            cmd_pos = FALSE;
+        } else if (WORD_IS("while") || WORD_IS("until") || WORD_IS("if")) {
+            depth++;
+            cmd_pos = TRUE;
+        } else if (WORD_IS("done") || WORD_IS("fi")) {
+            if (kw && depth == 0 && WORD_IS(kw)) return w;
+            depth--;
+            cmd_pos = FALSE;
+        } else if (WORD_IS("do") || WORD_IS("then") || WORD_IS("else") || WORD_IS("elif")) {
+            if (kw && depth == 0 && WORD_IS(kw)) return w;
+            cmd_pos = TRUE;
+        } else {
+            cmd_pos = FALSE;
+        }
+        #undef WORD_IS
+    }
+    if (depth_out) *depth_out = depth;
+    return NULL;
+}
+
+static char *ShellFindKeyword(char *s, const char *kw, Bool after_for) {
+    return ShellScanKeywords(s, kw, after_for, NULL);
+}
+
+/* How many for/while/until/if blocks `s` opens and does not close (negative if it closes more than it opens). */
+static I64 ShellOpenBlocks(char *s) {
+    I64 depth = 0;
+    ShellScanKeywords(s, NULL, FALSE, &depth);
+    return depth;
+}
+
+/* Whether the command text ends with a word or operator after which the next line continues it. */
+static Bool ShellEndsWithContinuation(const char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && isspace((unsigned char)s[n - 1])) n--;
+    if (n == 0) return TRUE;
+    if (s[n - 1] == '|' || s[n - 1] == '&' || s[n - 1] == ';') return TRUE;
+    static const char *words[] = { "do", "then", "else", "elif", NULL };
+    for (I64 i = 0; words[i]; ++i) {
+        size_t k = strlen(words[i]);
+        if (n >= k && strncmp(s + n - k, words[i], k) == 0 && (n == k || isspace((unsigned char)s[n - k - 1]) || s[n - k - 1] == ';')) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* Copies the text from `from` up to `to` into dst, without surrounding whitespace or a trailing ';'. */
+static U0 ShellCopyPart(char *dst, size_t cap, const char *from, const char *to) {
+    while (from < to && isspace((unsigned char)*from)) from++;
+    while (to > from && (isspace((unsigned char)to[-1]) || to[-1] == ';')) to--;
+    size_t n = (size_t)(to - from);
+    if (n > cap - 1) n = cap - 1;
+    memcpy(dst, from, n);
+    dst[n] = '\0';
+}
+
 /* Runs the body of a for/while/if, which may hold several commands separated by ';'. */
 static I64 ShellRunBody(char *body) {
     g_compound_depth++;
@@ -4702,92 +4818,84 @@ I64 ShellRunLogicalLine(char *line) {
 
     if (g_subst_depth == 0 && g_compound_depth == 0) TermAddHistory(line);
 
-    /* Scripting: for <var> in <items...>; do <cmds>; done */
+    /* Scripting: for <var> in <words>; do <cmds>; done */
     if (strncmp(line, "for ", 4) == 0) {
         char *p_in = strstr(line, " in ");
-        char *p_do = strstr(line, "; do ");
-        if (!p_do) p_do = strstr(line, " do ");
-        char *p_done = strstr(line, "; done");
-        if (!p_done) p_done = strstr(line, " done");
-        if (p_in && p_do && p_done && p_in < p_do && p_do < p_done) {
+        char *p_do = ShellFindKeyword(line + 3, "do", TRUE);
+        char *p_done = p_do ? ShellFindKeyword(p_do + 2, "done", FALSE) : NULL;
+        if (p_in && p_do && p_done && p_in < p_do) {
             char var_name[64];
-            size_t vlen = p_in - (line + 4);
-            if (vlen > 63) vlen = 63;
-            strncpy(var_name, line + 4, vlen);
-            var_name[vlen] = '\0';
-            while (vlen > 0 && isspace((unsigned char)var_name[vlen - 1])) var_name[--vlen] = '\0';
-
-            char items_raw[512];
-            size_t ilen = p_do - (p_in + 4);
-            if (ilen > 511) ilen = 511;
-            strncpy(items_raw, p_in + 4, ilen);
-            items_raw[ilen] = '\0';
+            ShellCopyPart(var_name, sizeof(var_name), line + 4, p_in);
+            char items_raw[1024];
+            ShellCopyPart(items_raw, sizeof(items_raw), p_in + 4, p_do);
             char items_str[1024];
             ShellExpandString(items_raw, items_str, sizeof(items_str));
-
-            char body[512];
-            char *body_start = p_do + (*p_do == ';' ? 5 : 4);
-            size_t blen = p_done - body_start;
-            if (blen > 511) blen = 511;
-            strncpy(body, body_start, blen);
-            body[blen] = '\0';
+            char body[1024];
+            ShellCopyPart(body, sizeof(body), p_do + 2, p_done);
+            if (var_name[0] == '\0' || body[0] == '\0') {
+                Print("holysh: syntax error: expected 'for NAME in WORDS; do COMMANDS; done'\n");
+                g_last_exit_code = 2;
+                return 2;
+            }
 
             I64 last_res = 0;
             char *saveptr = NULL;
             char *item = strtok_r(items_str, " \t\r\n", &saveptr);
+            g_loop_depth++;
             while (item) {
                 ShellSetEnv(var_name, item);
-                char body_copy[512];
-                strncpy(body_copy, body, sizeof(body_copy) - 1);
-                body_copy[sizeof(body_copy) - 1] = '\0';
+                char body_copy[1024];
+                snprintf(body_copy, sizeof(body_copy), "%s", body);
                 last_res = ShellRunBody(body_copy);
-                if (last_res == -999) return -999;
+                if (last_res == SHELL_EXIT) break;
+                if (last_res == SHELL_BREAK) { last_res = 0; break; }
+                if (last_res == SHELL_CONTINUE) last_res = 0;
                 item = strtok_r(NULL, " \t\r\n", &saveptr);
             }
+            g_loop_depth--;
+            if (last_res == SHELL_EXIT) return SHELL_EXIT;
+            g_last_exit_code = last_res;
             return last_res;
         }
+        Print("holysh: syntax error: expected 'for NAME in WORDS; do COMMANDS; done'\n");
+        g_last_exit_code = 2;
+        return 2;
     }
 
-    /* Scripting: if <cond>; then <cmds>; [else <cmds>;] fi */
+    /* Scripting: if <cond>; then <cmds>; [elif <cond>; then <cmds>;]... [else <cmds>;] fi */
     if (strncmp(line, "if ", 3) == 0) {
-        char *p_then = strstr(line, "; then ");
-        if (!p_then) p_then = strstr(line, " then ");
-        char *p_fi = strstr(line, "; fi");
-        if (!p_fi) p_fi = strstr(line, " fi");
-        if (p_then && p_fi && p_then < p_fi) {
-            char cond[256];
-            size_t clen = p_then - (line + 3);
-            if (clen > 255) clen = 255;
-            strncpy(cond, line + 3, clen);
-            cond[clen] = '\0';
+        char *p_then = ShellFindKeyword(line + 2, "then", FALSE);
+        char *p_fi = p_then ? ShellFindKeyword(p_then + 4, "fi", FALSE) : NULL;
+        if (p_then && p_fi) {
+            char *p_else = ShellFindKeyword(p_then + 4, "else", FALSE);
+            char *p_elif = ShellFindKeyword(p_then + 4, "elif", FALSE);
+            if (p_else && p_else > p_fi) p_else = NULL;
+            if (p_elif && p_elif > p_fi) p_elif = NULL;
+            if (p_elif && p_else && p_else < p_elif) p_elif = NULL; /* an elif after else is part of nothing */
+            char *then_end = p_elif ? p_elif : (p_else ? p_else : p_fi);
 
-            char *then_start = p_then + (*p_then == ';' ? 7 : 6);
-            char *p_else = strstr(then_start, "; else ");
-            if (!p_else) p_else = strstr(then_start, " else ");
-
-            char then_part[512];
-            char else_part[512];
+            char cond[1024];
+            ShellCopyPart(cond, sizeof(cond), line + 3, p_then);
+            char then_part[1024];
+            ShellCopyPart(then_part, sizeof(then_part), p_then + 4, then_end);
+            char else_part[1024];
             else_part[0] = '\0';
-
-            if (p_else && p_else < p_fi) {
-                size_t tlen = p_else - then_start;
-                if (tlen > 511) tlen = 511;
-                strncpy(then_part, then_start, tlen);
-                then_part[tlen] = '\0';
-
-                char *else_start = p_else + (*p_else == ';' ? 7 : 6);
-                size_t elen = p_fi - else_start;
-                if (elen > 511) elen = 511;
-                strncpy(else_part, else_start, elen);
-                else_part[elen] = '\0';
-            } else {
-                size_t tlen = p_fi - then_start;
-                if (tlen > 511) tlen = 511;
-                strncpy(then_part, then_start, tlen);
-                then_part[tlen] = '\0';
+            if (p_elif) {
+                /* "elif C; then X; ... fi" runs as the nested "if C; then X; ... fi" */
+                char rest[1024];
+                ShellCopyPart(rest, sizeof(rest), p_elif + 4, p_fi);
+                snprintf(else_part, sizeof(else_part), "if %s; fi", rest);
+            } else if (p_else) {
+                ShellCopyPart(else_part, sizeof(else_part), p_else + 4, p_fi);
+            }
+            if (cond[0] == '\0' || then_part[0] == '\0' || (p_else && else_part[0] == '\0')) {
+                Print("holysh: syntax error: expected 'if COMMANDS; then COMMANDS; fi'\n");
+                g_last_exit_code = 2;
+                return 2;
             }
 
-            I64 c_res = ShellRunLogicalLine(cond);
+            I64 c_res = ShellRunBody(cond);
+            if (SHELL_IS_JUMP(c_res)) return c_res;
             if (c_res == 0) {
                 return ShellRunBody(then_part);
             } else if (else_part[0] != '\0') {
@@ -4796,45 +4904,59 @@ I64 ShellRunLogicalLine(char *line) {
             g_last_exit_code = 0; /* a false condition with no else is not a failure */
             return 0;
         }
+        Print("holysh: syntax error: expected 'if COMMANDS; then COMMANDS; fi'\n");
+        g_last_exit_code = 2;
+        return 2;
     }
 
-    /* Scripting: while <cond>; do <cmds>; done */
-    if (strncmp(line, "while ", 6) == 0) {
-        char *p_do = strstr(line, "; do ");
-        if (!p_do) p_do = strstr(line, " do ");
-        char *p_done = strstr(line, "; done");
-        if (!p_done) p_done = strstr(line, " done");
-        if (p_do && p_done && p_do < p_done) {
-            char cond[256];
-            size_t clen = p_do - (line + 6);
-            if (clen > 255) clen = 255;
-            strncpy(cond, line + 6, clen);
-            cond[clen] = '\0';
-
-            char body[512];
-            char *body_start = p_do + (*p_do == ';' ? 5 : 4);
-            size_t blen = p_done - body_start;
-            if (blen > 511) blen = 511;
-            strncpy(body, body_start, blen);
-            body[blen] = '\0';
+    /* Scripting: while <cond>; do <cmds>; done, and until <cond>; do <cmds>; done */
+    Bool is_until = strncmp(line, "until ", 6) == 0;
+    if (strncmp(line, "while ", 6) == 0 || is_until) {
+        char *p_do = ShellFindKeyword(line + 5, "do", FALSE);
+        char *p_done = p_do ? ShellFindKeyword(p_do + 2, "done", FALSE) : NULL;
+        if (p_do && p_done) {
+            char cond[1024];
+            ShellCopyPart(cond, sizeof(cond), line + 6, p_do);
+            char body[1024];
+            ShellCopyPart(body, sizeof(body), p_do + 2, p_done);
+            if (cond[0] == '\0' || body[0] == '\0') {
+                Print("holysh: syntax error: expected '%s COMMANDS; do COMMANDS; done'\n", is_until ? "until" : "while");
+                g_last_exit_code = 2;
+                return 2;
+            }
 
             I64 last_res = 0;
             I64 loop_iters = 0;
-            while (loop_iters++ < 100) {
-                char cond_copy[256];
-                strncpy(cond_copy, cond, sizeof(cond_copy) - 1);
-                cond_copy[sizeof(cond_copy) - 1] = '\0';
-                if (ShellRunLogicalLine(cond_copy) != 0) break;
+            g_loop_depth++;
+            for (;;) {
+                if (loop_iters++ >= MAX_LOOP_ITERATIONS) {
+                    Print("holysh: %s: stopped after %lld iterations\n", is_until ? "until" : "while",
+                          (long long)MAX_LOOP_ITERATIONS);
+                    break;
+                }
+                char cond_copy[1024];
+                snprintf(cond_copy, sizeof(cond_copy), "%s", cond);
+                I64 c_res = ShellRunBody(cond_copy);
+                if (c_res == SHELL_EXIT) { last_res = SHELL_EXIT; break; }
+                if (c_res == SHELL_BREAK) { last_res = 0; break; }
+                if (c_res == SHELL_CONTINUE) continue;
+                if (is_until ? (c_res == 0) : (c_res != 0)) break;
 
-                char body_copy[512];
-                strncpy(body_copy, body, sizeof(body_copy) - 1);
-                body_copy[sizeof(body_copy) - 1] = '\0';
+                char body_copy[1024];
+                snprintf(body_copy, sizeof(body_copy), "%s", body);
                 last_res = ShellRunBody(body_copy);
-                if (last_res == -999) return -999;
+                if (last_res == SHELL_EXIT) break;
+                if (last_res == SHELL_BREAK) { last_res = 0; break; }
+                if (last_res == SHELL_CONTINUE) last_res = 0;
             }
-            g_last_exit_code = last_res; /* the loop's status is its body's, not the final false condition's */
+            g_loop_depth--;
+            if (last_res == SHELL_EXIT) return SHELL_EXIT;
+            g_last_exit_code = last_res; /* the loop's status is its body's, not the final condition's */
             return last_res;
         }
+        Print("holysh: syntax error: expected '%s COMMANDS; do COMMANDS; done'\n", is_until ? "until" : "while");
+        g_last_exit_code = 2;
+        return 2;
     }
 
     char *p = line;
@@ -4888,7 +5010,7 @@ I64 ShellRunLogicalLine(char *line) {
             *next_op = '\0';
             last_res = ShellExecutePipeline(p);
             p = next_op + 2;
-            if (last_res == -999) return -999;
+            if (SHELL_IS_JUMP(last_res)) return last_res;
 
             if (is_and && last_res != 0) {
                 char *skip_or = ShellFindUnquoted(p, "||");
@@ -4922,47 +5044,51 @@ I64 ShellExecuteScript(const char *path) {
     SysClose(fd);
     if (n <= 0) return 0;
     buf[n] = '\0';
+    return ShellRunScriptText(buf, path);
+}
 
+/*
+ * Runs the shell script text in `buf` (modified in place); `name` is used in messages. Returns the last status.
+ */
+static I64 ShellRunScriptText(char *buf, const char *name) {
+    /*
+     * Lines are gathered until every for/while/until/if they open is closed, then run as one command line;
+     * lines are joined with "; ", or with a space after do/then/else/elif and operators that continue a line.
+     */
     char *saveptr = NULL;
     char *line = strtok_r(buf, "\r\n", &saveptr);
     I64 res = 0;
-    char composite[1024];
+    char composite[4096];
     composite[0] = '\0';
-    Bool in_block = FALSE;
+    Bool overflow = FALSE;
 
     while (line) {
         while (*line && isspace((unsigned char)*line)) line++;
         if (*line && *line != '#') {
-            if (!in_block && (strncmp(line, "for ", 4) == 0 || strncmp(line, "if ", 3) == 0 || strncmp(line, "while ", 6) == 0) &&
-                strstr(line, "done") == NULL && strstr(line, "fi") == NULL) {
-                in_block = TRUE;
-                strncpy(composite, line, sizeof(composite) - 1);
-                composite[sizeof(composite) - 1] = '\0';
-            } else if (in_block) {
-                size_t clen = strlen(composite);
-                if (clen < sizeof(composite) - 2) {
-                    composite[clen++] = ' ';
-                    composite[clen] = '\0';
-                }
-                strncat(composite, line, sizeof(composite) - clen - 1);
-                if (strcmp(line, "done") == 0 || strstr(line, " done") != NULL ||
-                    strcmp(line, "fi") == 0 || strstr(line, " fi") != NULL) {
-                    in_block = FALSE;
-                    res = ShellRunLogicalLine(composite);
-                    composite[0] = '\0';
-                    if (res == -999) break;
-                }
-            } else {
-                res = ShellRunLogicalLine(line);
-                if (res == -999) break;
+            size_t clen = strlen(composite);
+            const char *sep = clen == 0 ? "" : (ShellEndsWithContinuation(composite) ? " " : "; ");
+            if (clen + strlen(sep) + strlen(line) + 1 > sizeof(composite)) {
+                overflow = TRUE;
+                break;
+            }
+            strcat(composite, sep);
+            strcat(composite, line);
+            if (ShellOpenBlocks(composite) <= 0) {
+                res = ShellExecuteCommandLine(composite);
+                composite[0] = '\0';
+                if (res == SHELL_EXIT) break;
             }
         }
         line = strtok_r(NULL, "\r\n", &saveptr);
     }
-    if (in_block && composite[0]) {
-        res = ShellRunLogicalLine(composite);
+    if (overflow) {
+        Print("holysh: %s: a command block is longer than %zu characters\n", name, sizeof(composite) - 1);
+        return 2;
     }
-    return res;
+    if (res != SHELL_EXIT && composite[0]) {
+        res = ShellExecuteCommandLine(composite); /* an unclosed block: reports the missing done/fi */
+    }
+    return SHELL_IS_JUMP(res) ? 0 : res;
 }
 
 /*
@@ -4978,53 +5104,30 @@ I64 ShellExecuteCommandLine(char *line) {
         while (*curr && isspace((unsigned char)*curr)) curr++;
         if (!*curr) break;
 
-        /* Compound block: for ... done */
-        if (strncmp(curr, "for ", 4) == 0) {
-            char *p_done = strstr(curr, "; done");
-            if (!p_done) p_done = strstr(curr, " done");
-            if (p_done) {
-                char *block_end = p_done + (*p_done == ';' ? 6 : 5);
-                while (*block_end && isspace((unsigned char)*block_end)) block_end++;
-                char next_c = *block_end;
-                *block_end = '\0';
-                last_res = ShellRunLogicalLine(curr);
-                *block_end = next_c;
-                if (next_c == ';') block_end++;
-                curr = block_end;
-                continue;
+        /* Compound command (for/while/until ... done, if ... fi): runs up to its matching closing keyword */
+        const char *closer = NULL;
+        I64 open_len = 0;
+        if (strncmp(curr, "for ", 4) == 0) { closer = "done"; open_len = 3; }
+        else if (strncmp(curr, "while ", 6) == 0) { closer = "done"; open_len = 5; }
+        else if (strncmp(curr, "until ", 6) == 0) { closer = "done"; open_len = 5; }
+        else if (strncmp(curr, "if ", 3) == 0) { closer = "fi"; open_len = 2; }
+        if (closer) {
+            char *p_close = ShellFindKeyword(curr + open_len, closer, open_len == 3 && curr[0] == 'f');
+            if (!p_close) {
+                Print("holysh: syntax error: missing '%s'\n", closer);
+                g_last_exit_code = 2;
+                return 2;
             }
-        }
-        /* Compound block: if ... fi */
-        else if (strncmp(curr, "if ", 3) == 0) {
-            char *p_fi = strstr(curr, "; fi");
-            if (!p_fi) p_fi = strstr(curr, " fi");
-            if (p_fi) {
-                char *block_end = p_fi + (*p_fi == ';' ? 4 : 3);
-                while (*block_end && isspace((unsigned char)*block_end)) block_end++;
-                char next_c = *block_end;
-                *block_end = '\0';
-                last_res = ShellRunLogicalLine(curr);
-                *block_end = next_c;
-                if (next_c == ';') block_end++;
-                curr = block_end;
-                continue;
-            }
-        }
-        /* Compound block: while ... done */
-        else if (strncmp(curr, "while ", 6) == 0) {
-            char *p_done = strstr(curr, "; done");
-            if (!p_done) p_done = strstr(curr, " done");
-            if (p_done) {
-                char *block_end = p_done + (*p_done == ';' ? 6 : 5);
-                while (*block_end && isspace((unsigned char)*block_end)) block_end++;
-                char next_c = *block_end;
-                *block_end = '\0';
-                last_res = ShellRunLogicalLine(curr);
-                *block_end = next_c;
-                if (next_c == ';') block_end++;
-                curr = block_end;
-                continue;
-            }
+            char *block_end = p_close + strlen(closer);
+            char next_c = *block_end;
+            *block_end = '\0';
+            last_res = ShellRunLogicalLine(curr);
+            *block_end = next_c;
+            if (SHELL_IS_JUMP(last_res)) return last_res;
+            while (*block_end && isspace((unsigned char)*block_end)) block_end++;
+            if (*block_end == ';') block_end++;
+            curr = block_end;
+            continue;
         }
 
         /* Normal command up to the first semicolon outside quotes and substitutions */
@@ -5033,7 +5136,7 @@ I64 ShellExecuteCommandLine(char *line) {
             *semi = '\0';
             last_res = ShellRunLogicalLine(curr);
             curr = semi + 1;
-            if (last_res == -999) return -999;
+            if (SHELL_IS_JUMP(last_res)) return last_res;
         } else {
             last_res = ShellRunLogicalLine(curr);
             break;

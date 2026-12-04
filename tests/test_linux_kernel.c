@@ -1179,6 +1179,43 @@ static void test_shell_redirection(void) {
     ASSERT_OUTPUT("echo \"a>b\" 'c<d' $((3>2))", "a>b c<d 1\n", "< and > inside quotes and $(( )) are not redirections");
 }
 
+/*
+ * ============================================================================
+ * [TDD Suite 21] Control Flow: Nesting, elif, until, break & continue, Scripts
+ * ============================================================================
+ */
+static void test_shell_control_flow(void) {
+    char out[4096];
+    printf(COLOR_CYAN "\n=== [TDD Suite 21] Control Flow: nesting, elif, until, break, continue, scripts ===\n" COLOR_RESET);
+
+    ASSERT_OUTPUT("for i in 1 2; do for j in a b; do echo $i$j; done; done", "1a\n1b\n2a\n2b\n", "nested for loops");
+    ASSERT_OUTPUT("if true; then if false; then echo A; else echo B; fi; else echo C; fi", "B\n", "nested if with else at both levels");
+    ASSERT_OUTPUT("for i in 1 2 3; do if [ $i -eq 2 ]; then echo two; elif [ $i -eq 3 ]; then echo three; else echo other; fi; done", "other\ntwo\nthree\n", "elif chains");
+    ASSERT_OUTPUT("i=0; until [ $i -ge 3 ]; do echo u$i; i=$((i+1)); done", "u0\nu1\nu2\n", "until loops while the condition fails");
+    ASSERT_OUTPUT("i=0; while [ $i -lt 2 ]; do j=0; while [ $j -lt 2 ]; do echo $i$j; j=$((j+1)); done; i=$((i+1)); done", "00\n01\n10\n11\n", "nested while loops");
+    ASSERT_OUTPUT("i=0; while [ $i -lt 250 ]; do i=$((i+1)); done; echo $i", "250\n", "while runs past 100 iterations");
+    ASSERT_OUTPUT("i=0; while true; do i=$((i+1)); if [ $i -ge 150 ]; then break; fi; done; echo $i", "150\n", "break leaves a while loop");
+    ASSERT_OUTPUT("for i in 1 2 3 4; do if [ $i -eq 2 ]; then continue; fi; echo $i; done", "1\n3\n4\n", "continue skips to the next item");
+    ASSERT_OUTPUT("for i in 1 2; do for j in a b c; do [ $j = b ] && break; echo $i$j; done; done", "1a\n2a\n", "break leaves only the innermost loop");
+    ASSERT_OUTPUT("break; echo after", "holysh: break: only meaningful in a for, while or until loop\nafter\n", "break outside a loop is reported and ignored");
+    ASSERT_OUTPUT("for i in 1 2; do exit; done; echo NOT", "", "exit inside a loop leaves the shell");
+    ASSERT_OUTPUT("echo done; echo fi; for f in \"done\" fi; do echo word $f; done", "done\nfi\nword done\nword fi\n", "done and fi as ordinary words");
+    int rc = exec_holy_unix("for x in a b", out, sizeof(out));
+    ASSERT_TRUE(rc == 2 && strstr(out, "missing 'done'") != NULL, "an unclosed for is a syntax error");
+    rc = exec_holy_unix("while do done", out, sizeof(out));
+    ASSERT_TRUE(rc == 2 && strstr(out, "syntax error") != NULL, "a while with no condition is a syntax error, not an endless loop");
+    ASSERT_OUTPUT("for i in 1 2; do :; done; : ; echo rc=$?", "rc=0\n", ": does nothing and succeeds");
+    rc = exec_holy_unix("if true; then echo x", out, sizeof(out));
+    ASSERT_TRUE(rc == 2 && strstr(out, "missing 'fi'") != NULL, "an unclosed if is a syntax error");
+
+    /* A multi-line script run with source: blocks span lines, nested if, continue */
+    exec_holy_unix("echo 'total=0' > /tmp/t.sh; echo 'for i in 1 2 3' >> /tmp/t.sh; echo 'do' >> /tmp/t.sh; "
+                   "echo '  if [ $i -eq 2 ]' >> /tmp/t.sh; echo '  then' >> /tmp/t.sh; echo '    continue' >> /tmp/t.sh; "
+                   "echo '  fi' >> /tmp/t.sh; echo '  total=$((total+i))' >> /tmp/t.sh; echo 'done' >> /tmp/t.sh; "
+                   "echo 'echo total=$total; echo second; false' >> /tmp/t.sh; source /tmp/t.sh; echo status=$?", out, sizeof(out));
+    ASSERT_STR_CONTAINS(out, "total=4\nsecond\nstatus=1\n", "a multi-line script with a nested block, continue, and ';' on one line");
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     printf(COLOR_YELLOW "========================================================\n");
@@ -1205,6 +1242,7 @@ int main(int argc, char **argv) {
     test_json_introspection_and_doldoc_modes();
     test_shell_expansion_and_status();
     test_shell_redirection();
+    test_shell_control_flow();
 
     printf("\n" COLOR_YELLOW "========================================================\n");
     printf("  TDD Test Results: " COLOR_GREEN "%d Passed" COLOR_RESET ", "
