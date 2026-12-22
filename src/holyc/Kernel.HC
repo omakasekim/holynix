@@ -39,7 +39,7 @@ static const char g_init_motd[] =
     "                     \033[93m__/ |                           \033[0m\n"
     "                    \033[93m|___/                            \033[0m\n"
     " =======================================================\n"
-    "  \033[96mHolyC Unix Kernel & Terminal Operating System (v0.2.0)\033[0m\n"
+    "  \033[96mHolyC Unix Kernel & Terminal Operating System (v0.3.0)\033[0m\n"
     "  \033[92mTerry A. Davis Memorial Edition - God's Chosen System\033[0m\n"
     " =======================================================\n"
     "\n"
@@ -61,7 +61,7 @@ static const char g_init_passwd[] =
 
 static const char g_init_os_release[] =
     "NAME=\"HolyC-Unix\"\n"
-    "VERSION=\"0.2.0-holyc (TerryDavis)\"\n"
+    "VERSION=\"0.3.0-holyc (TerryDavis)\"\n"
     "ID=holyc-unix\n"
     "PRETTY_NAME=\"HolyC Unix Terminal Operating System\"\n"
     "ANSI_COLOR=\"1;34\"\n"
@@ -164,7 +164,7 @@ I64 InitProcessTask(U0 *arg) {
 }
 
 U0 KernelBoot() {
-    KLog("[0.000000] HolyC Unix Kernel v0.2.0 (Terry Davis Memorial Edition) booting\n");
+    KLog("[0.000000] HolyC Unix Kernel v0.3.0 (Terry Davis Memorial Edition) booting\n");
     KLog("[0.001000] Initializing TempleOS 64-bit flat memory subsystem...\n");
     KLog("[0.002000] Mounting root Virtual File System (VFS)...\n");
     VFSInit();
@@ -537,6 +537,53 @@ I64 KernelRunTests() {
     I64 tar_check = SysOpen((const U8*)"/tmp/tar_test_out/etc/passwd", O_RDONLY);
     if (tar_check >= 0) SysClose(tar_check);
     if (tar_c == 0 && tar_l >= 0 && tar_x == 0 && tar_check >= 0) {
+        Print("\033[92mPASS\033[0m\n");
+        passed++;
+    } else {
+        Print("\033[91mFAIL\033[0m\n");
+    }
+
+    /* Test 19b: Tar extraction refuses a crafted member that climbs out of the destination */
+    total++;
+    Print("[TEST %lld] Tar Rejects '..' Member Names & Bad Checksums: ", (long long)total);
+    SysMkdir((const U8*)"/tmp/tar_trav_out");
+    {
+        CTarHeader evil;
+        MemSet(&evil, 0, sizeof(evil));
+        strncpy(evil.name, "a/../../tar_trav_escape", sizeof(evil.name) - 1);
+        snprintf(evil.mode, sizeof(evil.mode), "%07o", 0644u);
+        snprintf(evil.size, sizeof(evil.size), "%011o", 5u);
+        evil.typeflag = '0';
+        memcpy(evil.magic, "ustar", 5);
+        memcpy(evil.version, "00", 2);
+        snprintf(evil.chksum, sizeof(evil.chksum), "%06o", TarComputeChecksum(&evil));
+        evil.chksum[7] = ' ';
+        U8 blk[TAR_BLOCK_SIZE];
+        MemSet(blk, 0, sizeof(blk));
+        memcpy(blk, "EVIL\n", 5);
+        I64 efd = SysOpen((const U8*)"/tmp/tar_trav.tar", O_CREAT | O_WRONLY | O_TRUNC);
+        SysWrite(efd, (const U8*)&evil, TAR_BLOCK_SIZE);
+        SysWrite(efd, blk, TAR_BLOCK_SIZE);
+        MemSet(blk, 0, sizeof(blk));
+        SysWrite(efd, blk, TAR_BLOCK_SIZE);
+        SysWrite(efd, blk, TAR_BLOCK_SIZE);
+        SysClose(efd);
+    }
+    I64 trav_x = TarExtract("/tmp/tar_trav.tar", "/tmp/tar_trav_out");
+    I64 trav_fd = SysOpen((const U8*)"/tmp/tar_trav_escape", O_RDONLY);
+    if (trav_fd >= 0) SysClose(trav_fd);
+    /* A full 512-byte block that is not a tar header must be rejected */
+    {
+        U8 junk[TAR_BLOCK_SIZE];
+        MemSet(junk, 'A', sizeof(junk));
+        I64 jfd = SysOpen((const U8*)"/tmp/tar_junk.tar", O_CREAT | O_WRONLY | O_TRUNC);
+        SysWrite(jfd, junk, TAR_BLOCK_SIZE);
+        SysClose(jfd);
+    }
+    char junk_ls[256];
+    I64 junk_l = TarList("/tmp/tar_junk.tar", junk_ls, sizeof(junk_ls));
+    I64 junk_x = TarExtract("/tmp/tar_junk.tar", "/tmp/tar_junk_out");
+    if (trav_x == 1 && trav_fd < 0 && junk_l < 0 && junk_x < 0) {
         Print("\033[92mPASS\033[0m\n");
         passed++;
     } else {

@@ -46,6 +46,66 @@ static U32 TarComputeChecksum(const CTarHeader *hdr) {
     return sum;
 }
 
+/* Parse a NUL- or space-terminated octal field of at most `len` bytes. */
+static Bool TarParseOctal(const char *field, I64 len, U64 *out) {
+    U64 v = 0;
+    I64 i = 0;
+    while (i < len && field[i] == ' ') ++i;
+    I64 digits = 0;
+    for (; i < len && field[i] >= '0' && field[i] <= '7'; ++i, ++digits) {
+        if (v > (0x7FFFFFFFFFFFFFFFULL >> 3)) return FALSE;
+        v = (v << 3) | (U64)(field[i] - '0');
+    }
+    if (digits == 0) return FALSE;
+    for (; i < len; ++i) {
+        if (field[i] != ' ' && field[i] != '\0') return FALSE;
+    }
+    *out = v;
+    return TRUE;
+}
+
+/* A header is valid when its stored checksum matches and its size field parses. */
+static Bool TarHeaderValid(const CTarHeader *hdr, U64 *size_out) {
+    U64 stored = 0;
+    if (!TarParseOctal(hdr->chksum, sizeof(hdr->chksum), &stored)) return FALSE;
+    if (stored != TarComputeChecksum(hdr)) return FALSE;
+    return TarParseOctal(hdr->size, sizeof(hdr->size), size_out);
+}
+
+/* Copy the member name (ustar prefix + name) into out, always NUL-terminated. */
+static U0 TarMemberName(const CTarHeader *hdr, char *out, I64 out_len) {
+    char name[101];
+    char prefix[156];
+    memcpy(name, hdr->name, 100);
+    name[100] = '\0';
+    memcpy(prefix, hdr->prefix, 155);
+    prefix[155] = '\0';
+    if (memcmp(hdr->magic, "ustar", 5) == 0 && prefix[0])
+        snprintf(out, out_len, "%s/%s", prefix, name);
+    else
+        snprintf(out, out_len, "%s", name);
+}
+
+/* Drop leading '/', './' and '../' components, as GNU tar does when archiving. */
+static const char *TarStripLeading(const char *p) {
+    while (1) {
+        if (*p == '/') { ++p; continue; }
+        if (p[0] == '.' && p[1] == '/') { p += 2; continue; }
+        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) { p += (p[2] == '/') ? 3 : 2; continue; }
+        return p;
+    }
+}
+
+/* True if any path component is "..". */
+static Bool TarHasDotDot(const char *p) {
+    while (*p) {
+        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) return TRUE;
+        while (*p && *p != '/') ++p;
+        while (*p == '/') ++p;
+    }
+    return FALSE;
+}
+
 /* Create a tar archive from an existing file in VFS */
 I64 TarCreate(const char *tar_path, const char *src_path) {
     if (!tar_path || !src_path) return -1;
@@ -70,7 +130,12 @@ I64 TarCreate(const char *tar_path, const char *src_path) {
     MemSet(&hdr, 0, sizeof(hdr));
 
     /* Strip leading slash for relative tar path */
-    const char *rel_name = (*src_path == '/') ? src_path + 1 : src_path;
+    const char *rel_name = TarStripLeading(src_path);
+    if (!*rel_name || TarHasDotDot(rel_name)) {
+        SysClose(src_fd);
+        SysClose(tar_fd);
+        return -1;
+    }
     strncpy(hdr.name, rel_name, sizeof(hdr.name) - 1);
     snprintf(hdr.mode, sizeof(hdr.mode), "%07o", (unsigned int)(st.st_mode & 0777));
     snprintf(hdr.uid, sizeof(hdr.uid), "%07o", (unsigned int)st.st_uid);
@@ -128,18 +193,33 @@ I64 TarList(const char *tar_path, char *out_buf, I64 max_len) {
 
     while (1) {
         I64 n = SysRead(tar_fd, (U8*)&hdr, TAR_BLOCK_SIZE);
+        if (n > 0 && n < TAR_BLOCK_SIZE) {
+            SysClose(tar_fd);
+            snprintf(out_buf + offset, max_len - offset, "tar: truncated header block\n");
+            return -1;
+        }
         if (n < TAR_BLOCK_SIZE) break;
         if (hdr.name[0] == '\0') break; /* End of archive marker */
 
         U64 size = 0;
-        sscanf(hdr.size, "%llo", &size);
+        if (!TarHeaderValid(&hdr, &size)) {
+            SysClose(tar_fd);
+            snprintf(out_buf + offset, max_len - offset, "tar: invalid header checksum\n");
+            return -1;
+        }
+        char member[MAX_PATH_LEN];
+        TarMemberName(&hdr, member, sizeof(member));
+        char uname[33];
+        memcpy(uname, hdr.uname, 32);
+        uname[32] = '\0';
 
         offset += snprintf(out_buf + offset, max_len - offset,
                            "%-10s %8llu %s %s\n",
                            (hdr.typeflag == '5') ? "drwxr-xr-x" : "-rw-r--r--",
                            (unsigned long long)size,
-                           hdr.uname[0] ? hdr.uname : "terry",
-                           hdr.name);
+                           uname[0] ? uname : "terry",
+                           member);
+        if (offset >= max_len) offset = max_len - 1;
 
         if (offset >= max_len - 128) break;
 
@@ -173,7 +253,10 @@ static U0 TarEnsureParentDirs(const char *file_path) {
     VFSMkdir((const U8*)tmp, "/");
 }
 
-/* Extract files from a tar archive into destination directory */
+/* Extract files from a tar archive into destination directory.
+ * Returns the number of members skipped because their name climbs out of
+ * the destination (a ".." component), or -1 if the archive is unreadable
+ * or has a corrupt header. */
 I64 TarExtract(const char *tar_path, const char *dest_dir) {
     if (!tar_path) return -1;
     const char *base_dest = dest_dir ? dest_dir : "/tmp";
@@ -182,16 +265,34 @@ I64 TarExtract(const char *tar_path, const char *dest_dir) {
     if (tar_fd < 0) return -1;
 
     CTarHeader hdr;
+    I64 skipped = 0;
     while (1) {
         I64 n = SysRead(tar_fd, (U8*)&hdr, TAR_BLOCK_SIZE);
+        if (n > 0 && n < TAR_BLOCK_SIZE) {
+            SysClose(tar_fd);
+            return -1;
+        }
         if (n < TAR_BLOCK_SIZE) break;
         if (hdr.name[0] == '\0') break;
 
         U64 size = 0;
-        sscanf(hdr.size, "%llo", &size);
+        if (!TarHeaderValid(&hdr, &size)) {
+            SysClose(tar_fd);
+            return -1;
+        }
+        U64 data_blocks = (size + TAR_BLOCK_SIZE - 1) / TAR_BLOCK_SIZE;
+
+        char member[MAX_PATH_LEN];
+        TarMemberName(&hdr, member, sizeof(member));
+        const char *rel = TarStripLeading(member);
+        if (!*rel || TarHasDotDot(rel)) {
+            if (*rel) skipped++;
+            SysSeek(tar_fd, data_blocks * TAR_BLOCK_SIZE, VFS_SEEK_CUR);
+            continue;
+        }
 
         char target_full_path[MAX_PATH_LEN];
-        snprintf(target_full_path, sizeof(target_full_path), "%s/%s", base_dest, hdr.name);
+        snprintf(target_full_path, sizeof(target_full_path), "%s/%s", base_dest, rel);
         TarEnsureParentDirs(target_full_path);
 
         if (hdr.typeflag == '5') {
@@ -210,14 +311,13 @@ I64 TarExtract(const char *tar_path, const char *dest_dir) {
                 SysClose(out_fd);
             } else {
                 /* Skip content blocks */
-                U64 blocks = (size + TAR_BLOCK_SIZE - 1) / TAR_BLOCK_SIZE;
-                SysSeek(tar_fd, blocks * TAR_BLOCK_SIZE, VFS_SEEK_CUR);
+                SysSeek(tar_fd, data_blocks * TAR_BLOCK_SIZE, VFS_SEEK_CUR);
             }
         }
     }
 
     SysClose(tar_fd);
-    return 0;
+    return skipped;
 }
 
 #endif /* TAR_HC */

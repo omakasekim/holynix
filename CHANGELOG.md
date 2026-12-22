@@ -2,7 +2,7 @@
 
 All notable changes to HolyNix (`holy_unix` and `holyc`) are documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-22
 
 ### Added
 - **Shell variables and expansion (`holysh`)**: `NAME=value` (alone, or before a command for that command only), `unset`, `${NAME}`, `${NAME:-word}`, `${#NAME}`, arithmetic expansion `$(( ))` (C precedence, 64-bit wrapping, short-circuit `&&`/`||`, division-by-zero error), and command substitution `$(command)` / `` `command` `` (nested up to 8 levels). `for` word lists are expanded, and `printenv NAME` prints one variable.
@@ -11,7 +11,11 @@ All notable changes to HolyNix (`holy_unix` and `holyc`) are documented in this 
 - **Control flow**: `for`, `while` and `if` nest to any depth; `elif`, `until`, `break`, `continue` and `:` are added. Scripts (and `source`) may spread a block over several lines and put several `;`-separated commands on one line. A `while` loop runs up to 1,000,000 iterations, not 100, and says so when it stops; unclosed or empty blocks are syntax errors.
 - **Standard error redirection**: `2>file`, `2>>file`, `2>/dev/null`, `2>&1` (errors join standard output, including into pipes), `&>file` and `>&2`. Redirections may appear anywhere in a command, and several may be combined.
 
+### Security
+- `tar -xf` wrote members outside the destination: an archive made with `cd /tmp/s/t; tar -cf a.tar ../x` and extracted into `/tmp/d/e` wrote `/tmp/d/x`. Members whose name has a `..` component are now skipped (reported, exit status 2), leading `/` is dropped, and `tar -cf` strips leading `/`, `./` and `../` from stored names like GNU tar.
+
 ### Fixed
+- `tar -tf`/`-xf` accepted any data as a header: a file that is not a tar archive was listed or "extracted". The header checksum and size field are now checked, a truncated header block is an error, and member names are read within their fields (a 100-character name without a NUL ran into the following fields), with the ustar `prefix` joined in.
 - Nested blocks ended at the first `done` or `fi`, so `for ... do for ... done; done` and an `if` inside an `if` failed.
 - `2>&1` created a file named `&1` and swallowed the command's output; `2>file` passed `2` to the command as an argument and sent standard output to the file.
 - A redirection to a file that cannot be opened is reported, and the command is not run.

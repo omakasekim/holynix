@@ -538,7 +538,7 @@ U0 ShellCmdUname(I64 argc, char **argv) {
                       "\"version\":\"%s\",\"machine\":\"x86_64\",\"os\":\"GNU/TempleOS\"}\n",
                       g_sysctl_hostname, HOLYNIX_KERNEL_RELEASE, HOLYNIX_VERSION);
     } else if (all) {
-        ShellPrintOut("HolyC-Unix %s %s Darwin arm64 HolyC-Compiler-v0.2.0 GNU/TempleOS\n",
+        ShellPrintOut("HolyC-Unix %s %s Darwin arm64 HolyC-Compiler-v0.3.0 GNU/TempleOS\n",
                       g_sysctl_hostname, HOLYNIX_KERNEL_RELEASE);
     } else {
         ShellPrintOut("HolyC-Unix\n");
@@ -2984,9 +2984,14 @@ U0 ShellCmdTar(I64 argc, char **argv) {
     }
     if (strcmp(mode, "-xf") == 0) {
         const char *dest = (argc > 3) ? argv[3] : "/tmp";
-        if (TarExtract(argv[2], dest) == 0) {
+        I64 tar_rc = TarExtract(argv[2], dest);
+        if (tar_rc == 0) {
             ShellPrintOut("Extracted tar archive '%s' to '%s'\n", argv[2], dest);
             g_last_exit_code = 0;
+        } else if (tar_rc > 0) {
+            ShellPrintOut("tar: skipped %lld member(s) with '..' in the name\n", (long long)tar_rc);
+            ShellPrintOut("Extracted tar archive '%s' to '%s'\n", argv[2], dest);
+            g_last_exit_code = 2;
         } else {
             ShellPrintOut("tar: failed to extract '%s'\n", argv[2]);
             g_last_exit_code = 1;

@@ -68,13 +68,13 @@ jobs:
           make clean
           make all CC=$CC
 
-      - name: Run In-Kernel Subsystem Test Suite (55/55)
+      - name: Run In-Kernel Subsystem Test Suite (56/56)
         env:
           CC: ${{ matrix.compiler }}
         run: |
           ./bin/holy_unix --test
 
-      - name: Run POSIX & HolyNix TDD Test Suite (270/270)
+      - name: Run POSIX & HolyNix TDD Test Suite (394/394)
         env:
           CC: ${{ matrix.compiler }}
         run: |

@@ -40,7 +40,7 @@
 
 #define MAX_INCLUDES 256
 #define MAX_INC_DIRS 16
-#define HOLYC_COMPILER_VERSION "0.2.0"
+#define HOLYC_COMPILER_VERSION "0.3.0"
 
 static char g_included_files[MAX_INCLUDES][PATH_MAX];
 static int g_included_count = 0;

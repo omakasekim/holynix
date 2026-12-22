@@ -2,7 +2,7 @@
 
 [![HolyNix CI](https://github.com/omakasekim/holynix/actions/workflows/ci.yml/badge.svg)](https://github.com/omakasekim/holynix/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![HolyC: v0.2.0](https://img.shields.io/badge/HolyC-v0.2.0-blue.svg)](https://github.com/omakasekim/holynix)
+[![HolyC: v0.3.0](https://img.shields.io/badge/HolyC-v0.3.0-blue.svg)](https://github.com/omakasekim/holynix)
 [![POSIX: Compliant](https://img.shields.io/badge/POSIX-Compliant-brightgreen.svg)](https://github.com/omakasekim/holynix)
 
 > *"An idiot admires complexity, a genius admires simplicity."* — **Terry A. Davis**
@@ -175,7 +175,7 @@ make
 
 ### 3. Run Automated Tests
 ```bash
-# Run in-kernel tests (55/55) + Linux POSIX compliance TDD test suite (388/388)
+# Run in-kernel tests (56/56) + Linux POSIX compliance TDD test suite (394/394)
 make test
 
 # Or run the complete automated end-to-end verification script:
@@ -201,7 +201,7 @@ To run commands non-interactively in batch mode:
 
 HolyNix is verified on every commit across a **4-runner CI matrix** on GitHub Actions:
 
-| Runner OS | Compiler | In-Kernel (55/55) | POSIX TDD (388/388) | End-to-End Suite |
+| Runner OS | Compiler | In-Kernel (56/56) | POSIX TDD (394/394) | End-to-End Suite |
 | :--- | :---: | :---: | :---: | :---: |
 | **Ubuntu Linux** (`ubuntu-latest`) | `gcc` | **PASS** | **PASS** | **PASS** |
 | **Ubuntu Linux** (`ubuntu-latest`) | `clang` | **PASS** | **PASS** | **PASS** |
@@ -432,6 +432,11 @@ MOTD verified
 ```
 
 ---
+
+## What's New in v0.3.0
+
+- **Shell (`holysh`)**: variables and `${...}` expansion, `$(( ))` arithmetic, `$(command)` substitution, functions, `case`, nested `for`/`while`/`if` with `elif`/`until`/`break`/`continue`, here-documents, `2>`/`2>&1`/`&>` redirection and correct exit statuses (see the CHANGELOG).
+- **`tar` is safe on untrusted archives**: `tar -xf` skips members whose name contains a `..` component (and exits with status 2), so an archive can no longer write outside the destination directory; `tar -cf` drops leading `/`, `./` and `../` from member names, as GNU tar does. Headers with a bad checksum or a truncated block are rejected instead of being extracted as garbage, and over-long names are read within their 100-byte field.
 
 ## What's New in v0.2.0
 

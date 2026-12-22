@@ -422,6 +422,19 @@ static void test_linux_advanced_subsystems(void) {
     exec_holy_unix("tar -cf /tmp/test_arc2.tar /etc/passwd; tar -xf /tmp/test_arc2.tar /tmp/extract_dest; cat /tmp/extract_dest/etc/passwd", out, sizeof(out));
     ASSERT_STR_CONTAINS(out, "Terry A. Davis", "tar -xf extracts file and preserves content");
 
+    /* tar must not write outside the destination directory (path traversal) */
+    exec_holy_unix("mkdir /tmp/ts; mkdir /tmp/ts/t; echo PWNED > /tmp/ts/x; cd /tmp/ts/t; tar -cf /tmp/trav.tar ../x; tar -tf /tmp/trav.tar", out, sizeof(out));
+    ASSERT_STR_NOT_CONTAINS(out, "terry ../x", "tar -cf strips leading ../ from member names");
+    exec_holy_unix("mkdir /tmp/ts; mkdir /tmp/ts/t; echo PWNED > /tmp/ts/x; cd /tmp/ts/t; tar -cf /tmp/trav.tar ../x; mkdir /tmp/td; mkdir /tmp/td/e; tar -xf /tmp/trav.tar /tmp/td/e; cat /tmp/td/x; cat /tmp/td/e/x", out, sizeof(out));
+    ASSERT_STR_CONTAINS(out, "cat: /tmp/td/x: No such file", "tar -xf never writes above the destination directory");
+    ASSERT_STR_CONTAINS(out, "PWNED", "tar -xf puts a stripped ../ member inside the destination");
+    exec_holy_unix("cd /home/terry; tar -cf /tmp/abs.tar ../../etc/motd; tar -tf /tmp/abs.tar", out, sizeof(out));
+    ASSERT_STR_CONTAINS(out, " etc/motd", "tar -cf stores ../../etc/motd as etc/motd");
+    exec_holy_unix("echo not-a-tar-archive-at-all > /tmp/junk.tar; tar -tf /tmp/junk.tar; echo rc=$?; tar -xf /tmp/junk.tar /tmp/jx; echo rc=$?", out, sizeof(out));
+    ASSERT_STR_NOT_CONTAINS(out, "rc=0", "tar rejects a truncated header block");
+    exec_holy_unix("i=0; s=; while [ $i -lt 40 ]; do s=${s}0123456789ABCDEF; i=$((i+1)); done; echo $s > /tmp/junk.tar; tar -tf /tmp/junk.tar; echo rc=$?; tar -xf /tmp/junk.tar /tmp/jx; echo rc=$?; ls /tmp/jx", out, sizeof(out));
+    ASSERT_STR_NOT_CONTAINS(out, "rc=0", "tar rejects a file that is not a tar archive (bad header checksum)");
+
     /* 8.6 Simulated Network & Ping */
     exec_holy_unix("ping -c 2 localhost", out, sizeof(out));
     ASSERT_STR_CONTAINS(out, "64 bytes from 127.0.0.1", "ping outputs ICMP echo replies");
@@ -1005,7 +1018,7 @@ static void test_holyc_compiler_toolchain(void) {
 
     /* 17.1 Compiler version */
     exec_raw_cmd("./tools/holyc --version 2>&1", out, sizeof(out));
-    ASSERT_STR_CONTAINS(out, "HolyC Compiler v0.2.0", "tools/holyc --version reports v0.2.0");
+    ASSERT_STR_CONTAINS(out, "HolyC Compiler v0.3.0", "tools/holyc --version reports v0.3.0");
 
     /* 17.2 AST & Transpiler JSON inspection on tests/test_holyc.HC and src/holyc/Kernel.HC */
     exec_raw_cmd("./tools/holyc --ast --json tests/test_holyc.HC 2>&1", out, sizeof(out));
@@ -1044,16 +1057,16 @@ static void test_json_introspection_and_doldoc_modes(void) {
 
     /* 18.1 CLI --version and --bench --json */
     exec_raw_cmd("./bin/holy_unix --version 2>&1", out, sizeof(out));
-    ASSERT_STR_CONTAINS(out, "HolyNix (holy_unix) v0.2.0", "holy_unix --version reports v0.2.0");
+    ASSERT_STR_CONTAINS(out, "HolyNix (holy_unix) v0.3.0", "holy_unix --version reports v0.3.0");
 
     exec_raw_cmd("./bin/holy_unix --bench --json 2>&1", out, sizeof(out));
-    ASSERT_STR_CONTAINS(out, "\"version\":\"0.2.0\"", "holy_unix --bench --json reports version 0.2.0");
+    ASSERT_STR_CONTAINS(out, "\"version\":\"0.3.0\"", "holy_unix --bench --json reports version 0.3.0");
     ASSERT_STR_CONTAINS(out, "\"ast_lines_per_sec\":", "holy_unix --bench --json reports ast_lines_per_sec");
     ASSERT_STR_CONTAINS(out, "\"vfs_iops\":", "holy_unix --bench --json reports vfs_iops");
 
     /* 18.2 Shell JSON introspection flags */
     exec_holy_unix("uname --json", out, sizeof(out));
-    ASSERT_STR_CONTAINS(out, "\"release\":\"0.2.0-holyc\"", "uname --json outputs kernel release 0.2.0-holyc");
+    ASSERT_STR_CONTAINS(out, "\"release\":\"0.3.0-holyc\"", "uname --json outputs kernel release 0.3.0-holyc");
 
     exec_holy_unix("ps --json", out, sizeof(out));
     ASSERT_STR_CONTAINS(out, "\"tasks\":[", "ps --json outputs structured tasks array");

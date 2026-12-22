@@ -358,11 +358,11 @@ U0 HolyFetchRun() {
     Print("\n");
     Print("  \033[93m         _  _           \033[92mterry@holy-unix\033[0m\n");
     Print("  \033[93m        | \\/ |          \033[90m----------------------\033[0m\n");
-    Print("  \033[93m     ---|  /\\  |---     \033[96mOS:\033[0m HolyNix 0.2.0 (Terry Davis Memorial Edition)\n");
-    Print("  \033[93m        |_/  \\_|        \033[96mKernel:\033[0m 0.2.0-holyc (x86_64/arm64)\n");
+    Print("  \033[93m     ---|  /\\  |---     \033[96mOS:\033[0m HolyNix 0.3.0 (Terry Davis Memorial Edition)\n");
+    Print("  \033[93m        |_/  \\_|        \033[96mKernel:\033[0m 0.3.0-holyc (x86_64/arm64)\n");
     Print("  \033[93m         /    \\         \033[96mUptime:\033[0m %lld seconds (%lld ticks)\n",
           (long long)KernelGetUptimeSec(), (long long)KernelGetTicks());
-    Print("  \033[93m        /  /\\  \\        \033[96mShell:\033[0m holysh 0.2.0\n");
+    Print("  \033[93m        /  /\\  \\        \033[96mShell:\033[0m holysh 0.3.0\n");
     Print("  \033[93m       /__/  \\__\\       \033[96mResolution:\033[0m 640x480 16-Color VGA\n");
     Print("  \033[93m                        \033[96mMemory:\033[0m 16384 kB / 65536 kB\n");
     Print("  \033[93m                        \033[96mTasks:\033[0m 4 active tasks\n");

@@ -1036,7 +1036,7 @@ U0 HolyCRunScript(const U8 *path) {
 U0 HolyCRepl() {
     ReplInitVars();
     Print("\033[93m====================================================\033[0m\n");
-    Print("\033[96mHolyC Interactive REPL v0.2.0 (TempleOS Environment)\033[0m\n");
+    Print("\033[96mHolyC Interactive REPL v0.3.0 (TempleOS Environment)\033[0m\n");
     Print("\033[90mType HolyC statements, \"String\\n\";, God;, or Exit;\033[0m\n");
     Print("\033[93m====================================================\033[0m\n");
 
