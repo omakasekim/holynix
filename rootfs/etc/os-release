@@ -1,5 +1,5 @@
 NAME="HolyC-Unix"
-VERSION="0.3.0-holyc (TerryDavis)"
+VERSION="0.3.1-holyc (TerryDavis)"
 ID=holyc-unix
 PRETTY_NAME="HolyC Unix Terminal Operating System"
 ANSI_COLOR="1;34"

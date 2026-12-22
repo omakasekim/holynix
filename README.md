@@ -2,7 +2,7 @@
 
 [![HolyNix CI](https://github.com/omakasekim/holynix/actions/workflows/ci.yml/badge.svg)](https://github.com/omakasekim/holynix/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![HolyC: v0.3.0](https://img.shields.io/badge/HolyC-v0.3.0-blue.svg)](https://github.com/omakasekim/holynix)
+[![HolyC: v0.3.1](https://img.shields.io/badge/HolyC-v0.3.1-blue.svg)](https://github.com/omakasekim/holynix)
 [![POSIX: Compliant](https://img.shields.io/badge/POSIX-Compliant-brightgreen.svg)](https://github.com/omakasekim/holynix)
 
 > *"An idiot admires complexity, a genius admires simplicity."* — **Terry A. Davis**

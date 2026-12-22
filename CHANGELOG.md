@@ -2,6 +2,11 @@
 
 All notable changes to HolyNix (`holy_unix` and `holyc`) are documented in this file.
 
+## [0.3.1] - 2026-12-22
+
+### Fixed
+- The 0.3.0 commit left the version in `uname`, `sysctl`, `man` pages and `/proc` at 0.2.0 while `--version` tests expected 0.3.0. Every version string now reads 0.3.1.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

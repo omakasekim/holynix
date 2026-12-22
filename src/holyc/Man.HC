@@ -165,7 +165,7 @@ U0 ManDisplayPage(const ManEntry *e) {
     Print("\033[92mAUTHOR\033[0m\n");
     Print("       HolyC-Unix Kernel Team (Terry A. Davis Memorial Architecture)\n\n");
 
-    Print("\033[93mHolyC-Unix 0.2.0\033[0m                 \033[90mNovember 2026\033[0m                      \033[93m%s(%d)\033[0m\n",
+    Print("\033[93mHolyC-Unix 0.3.1\033[0m                 \033[90mNovember 2026\033[0m                      \033[93m%s(%d)\033[0m\n",
           e->name, e->section);
 }
 
