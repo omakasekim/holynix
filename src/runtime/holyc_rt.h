@@ -194,9 +194,16 @@ static inline U8 *StrCpy(U8 *dst, const U8 *src) {
     return (U8*)strcpy((char*)dst, (const char*)src);
 }
 
+/*
+ * Copies at most n characters and always ends dst with a NUL, so dst needs room for n + 1 bytes.
+ * (Callers pass sizeof(dst) - 1; plain strncpy left the last byte unset when src was too long.)
+ */
 static inline U8 *StrNCpy(U8 *dst, const U8 *src, I64 n) {
-    if (!dst || !src || n <= 0) return dst;
-    return (U8*)strncpy((char*)dst, (const char*)src, (size_t)n);
+    if (!dst || !src || n < 0) return dst;
+    size_t len = strnlen((const char*)src, (size_t)n);
+    memmove(dst, src, len);
+    dst[len] = '\0';
+    return dst;
 }
 
 static inline U8 *StrCat(U8 *dst, const U8 *src) {

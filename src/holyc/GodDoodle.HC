@@ -50,7 +50,7 @@ I64 GodDoodleRender(char *out_buf, I64 max_len) {
     U64 seed = RandU64();
     const char *title = g_doodle_titles[seed % title_count];
 
-    offset += snprintf(out_buf + offset, max_len - offset,
+    offset += BufPrint(out_buf, offset, max_len,
                        "\n\033[93m+----------------------------------------------+\033[0m\n"
                        "\033[93m|   \033[97mDIVINE TEMPLEOS GOD DOODLE CANVAS\033[93m          |\033[0m\n"
                        "\033[93m|   \033[96mVision: %-34s\033[93m |\033[0m\n"
@@ -59,7 +59,7 @@ I64 GodDoodleRender(char *out_buf, I64 max_len) {
 
     /* Generate a 10 x 42 symmetric canvas */
     for (I64 r = 0; r < 9; ++r) {
-        offset += snprintf(out_buf + offset, max_len - offset, "\033[93m| \033[0m");
+        offset += BufPrint(out_buf, offset, max_len, "\033[93m| \033[0m");
 
         char row_half[22];
         for (I64 c = 0; c < 21; ++c) {
@@ -71,7 +71,7 @@ I64 GodDoodleRender(char *out_buf, I64 max_len) {
         /* Print left half */
         for (I64 c = 0; c < 21; ++c) {
             const char *col = g_doodle_colors[(r + c + (I64)(seed & 7)) % color_count];
-            offset += snprintf(out_buf + offset, max_len - offset, "%s%c", col, row_half[c]);
+            offset += BufPrint(out_buf, offset, max_len, "%s%c", col, row_half[c]);
         }
 
         /* Print right half (symmetric reflection) */
@@ -80,14 +80,14 @@ I64 GodDoodleRender(char *out_buf, I64 max_len) {
             char sym_char = row_half[c];
             if (sym_char == '/') sym_char = '\\';
             else if (sym_char == '\\') sym_char = '/';
-            offset += snprintf(out_buf + offset, max_len - offset, "%s%c", col, sym_char);
+            offset += BufPrint(out_buf, offset, max_len, "%s%c", col, sym_char);
         }
 
-        offset += snprintf(out_buf + offset, max_len - offset, " \033[93m|\033[0m\n");
+        offset += BufPrint(out_buf, offset, max_len, " \033[93m|\033[0m\n");
         if (offset >= max_len - 256) break;
     }
 
-    offset += snprintf(out_buf + offset, max_len - offset,
+    offset += BufPrint(out_buf, offset, max_len,
                        "\033[93m+----------------------------------------------+\033[0m\n"
                        "\033[92mGod says:\033[0m %s %s %s %s %s\n\n",
                        GodGetWord(), GodGetWord(), GodGetWord(), GodGetWord(), GodGetWord());

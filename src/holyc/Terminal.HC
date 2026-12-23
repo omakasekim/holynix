@@ -10,10 +10,12 @@
 #include "RingBuffer.HC"
 
 #define MAX_HISTORY 64
-#define HISTORY_LINE_LEN 256
+#define HISTORY_LINE_LEN 4096  /* longer lines are not kept: running a cut-short one again would be wrong */
 
 static struct termios g_orig_termios;
+static struct termios g_raw_termios;
 static Bool g_raw_mode_active = FALSE;
+static Bool g_command_mode = FALSE;
 static Bool g_templeos_blue_theme = FALSE;
 
 static U8 g_history[MAX_HISTORY][HISTORY_LINE_LEN];
@@ -65,7 +67,7 @@ U0 TermRestore() {
     if (g_raw_mode_active) {
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_orig_termios);
         /* Reset terminal color & attributes */
-        TermWriteRaw("\033[0m\033[?25h", 9);
+        TermWriteRaw("\033[0m\033[?25h", 10);
         g_raw_mode_active = FALSE;
     }
 }
@@ -89,21 +91,53 @@ U0 TermInitRaw() {
     raw.c_cc[VTIME] = 0;
 
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != -1) {
+        g_raw_termios = raw;
         g_raw_mode_active = TRUE;
         atexit(TermRestore);
     }
 }
 
+static U0 TermOnInterrupt(int sig) {
+    (U0)sig;
+    g_interrupted = 1;
+}
+
+/*
+ * While a command runs the terminal is in its usual mode: Ctrl+C stops the command (see g_interrupted) and
+ * Ctrl+D ends its input. The line editor below needs raw mode, where both are ordinary keys. TCSANOW keeps
+ * what was typed or pasted ahead.
+ */
+U0 TermCommandMode(Bool on) {
+    if (!g_raw_mode_active || on == g_command_mode) return;
+    g_command_mode = on;
+    struct sigaction sa;
+    MemSet(&sa, 0, sizeof(sa));
+    if (on) sa.sa_handler = TermOnInterrupt; /* no SA_RESTART: a waiting read or sleep must return */
+    else sa.sa_handler = SIG_DFL;
+    sigaction(SIGINT, &sa, NULL);
+    tcsetattr(STDIN_FILENO, TCSANOW, on ? &g_orig_termios : &g_raw_termios);
+}
+
 I64 TermRead(U8 *buf, I64 count) {
     if (!buf || count <= 0) return 0;
+    if (!g_raw_mode_active) {
+        /* The shell reads its lines from the same stream with fgets, so its buffer must be shared */
+        I64 got = 0;
+        int c;
+        while (got < count && (c = getchar()) != EOF) {
+            buf[got++] = (U8)c;
+            if (c == '\n') break;
+        }
+        return got;
+    }
     ssize_t n = read(STDIN_FILENO, buf, (size_t)count);
-    return (n >= 0) ? (I64)n : -1;
+    return (n >= 0) ? (I64)n : (errno == EINTR ? -K_EINTR : -K_EIO);
 }
 
 I64 TermWrite(const U8 *buf, I64 count) {
     if (!buf || count <= 0) return 0;
     ssize_t n = write(STDOUT_FILENO, buf, (size_t)count);
-    return (n >= 0) ? (I64)n : -1;
+    return (n >= 0) ? (I64)n : (errno == EINTR ? -K_EINTR : -K_EIO);
 }
 
 U0 TermClearScreen() {
@@ -125,7 +159,7 @@ U0 TermToggleTheme() {
 }
 
 U0 TermAddHistory(const U8 *cmd) {
-    if (!cmd || cmd[0] == '\0') return;
+    if (!cmd || cmd[0] == '\0' || StrLen(cmd) >= HISTORY_LINE_LEN) return;
     if (g_history_count > 0 && StrCmp(g_history[g_history_count - 1], cmd) == 0) {
         return; /* Avoid consecutive duplicates */
     }
@@ -141,10 +175,10 @@ U0 TermAddHistory(const U8 *cmd) {
 
 /* Tab completion candidates list */
 static const char *g_builtin_commands[] = {
-    "cat", "cd", "clear", "cp", "dmesg", "echo", "ed",
-    "exit", "false", "god", "grep", "head", "help", "holyc",
-    "kill", "ls", "mkdir", "mv", "ps", "pwd", "reboot",
-    "rm", "theme", "top", "touch", "true", "uname", "uptime",
+    "alias", "cat", "cd", "clear", "cp", "curl", "cut", "date", "diff", "dmesg", "echo", "ed",
+    "env", "exit", "export", "false", "find", "god", "grep", "head", "help", "history", "holyc",
+    "kill", "ls", "man", "mkdir", "mv", "ps", "pwd", "reboot", "redsea",
+    "rm", "rmdir", "sed", "sort", "stat", "sync", "tail", "tar", "theme", "top", "touch", "true", "uname", "uptime",
     "wc", "whoami", NULL
 };
 
@@ -155,7 +189,7 @@ static U0 TermDoTabCompletion(U8 *line_buf, I64 *pos, I64 *len, I64 max_len) {
         word_start--;
     }
     I64 prefix_len = *pos - word_start;
-    if (prefix_len <= 0) return;
+    if (prefix_len <= 0 || *pos != *len) return; /* completes at the end of the line only */
 
     U8 prefix[64];
     I64 copy_len = Min(prefix_len, 63);
@@ -208,6 +242,7 @@ static U0 TermDoTabCompletion(U8 *line_buf, I64 *pos, I64 *len, I64 max_len) {
  */
 I64 TermReadLine(U8 *buf, I64 max_len, const U8 *prompt) {
     if (!buf || max_len <= 0) return -1;
+    TermCommandMode(FALSE);
 
     if (prompt) {
         Print("%s", prompt);
@@ -224,7 +259,17 @@ I64 TermReadLine(U8 *buf, I64 max_len, const U8 *prompt) {
             return -1;
         }
         I64 l = StrLen(buf);
-        if (l > 0 && buf[l - 1] == '\n') buf[--l] = '\0';
+        if (l > 0 && buf[l - 1] == '\n') {
+            buf[--l] = '\0';
+        } else if (l + 1 == max_len) {
+            int c, extra = 0;
+            while ((c = getchar()) != EOF && c != '\n') extra = 1;
+            if (extra) {
+                Print("line longer than %lld characters ignored\n", (long long)(max_len - 1));
+                buf[0] = '\0';
+                return 0;
+            }
+        }
         return l;
     }
 
@@ -238,7 +283,7 @@ I64 TermReadLine(U8 *buf, I64 max_len, const U8 *prompt) {
         if (c == '\r' || c == '\n') {
             buf[len] = '\0';
             TermWriteRaw("\r\n", 2);
-            if (len > 0) {
+            if (len > 0 && buf[0] != '!') { /* !! must find the command before it, not itself */
                 TermAddHistory(buf);
             }
             return len;

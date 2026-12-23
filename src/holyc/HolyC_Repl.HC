@@ -16,8 +16,9 @@
 #include "VFS.HC"
 #include "GodWords.HC"
 #include "Terminal.HC"
+#include "Syscall.HC"
 
-#define MAX_REPL_VARS 64
+#define MAX_REPL_VARS 1024
 #define MAX_REPL_MACROS 32
 
 class CReplVar {
@@ -77,6 +78,8 @@ I64 ReplGetVar(const U8 *name, I64 default_val) {
     return default_val;
 }
 
+static U0 ReplError(const char *what, const char *text);
+
 U0 ReplSetVar(const U8 *name, I64 val) {
     for (I64 i = 0; i < MAX_REPL_VARS; ++i) {
         if (g_repl_vars[i].is_set && StrCmp(g_repl_vars[i].name, name) == 0) {
@@ -92,6 +95,7 @@ U0 ReplSetVar(const U8 *name, I64 val) {
             return;
         }
     }
+    ReplError("too many variables to add", (const char*)name);
 }
 
 Bool ReplIsMacroDefined(const char *name) {
@@ -162,13 +166,41 @@ typedef struct {
 
 static I64 ReplParseLogicalOr(CExprParser *ep);
 
+/* Set, after a message, by a statement that cannot be run; the script or --eval then ends with status 1. */
+static Bool g_repl_failed = FALSE;
+
+/* At the HolyC> prompt each assignment shows its new value; a program prints only what it asks for. */
+static Bool g_repl_echo = FALSE;
+
+static U0 ReplError(const char *what, const char *text) {
+    if (!g_repl_failed) Print("\033[91mHolyC: %s: %.200s\033[0m\n", what, text);
+    g_repl_failed = TRUE;
+}
+
+/* Loop passes and macro expansions left before a script is stopped as endless. */
+#define REPL_MAX_STEPS 1000000
+static I64 g_repl_steps = REPL_MAX_STEPS;
+
+static Bool ReplStep() {
+    if (g_interrupted || g_repl_steps <= 0) {
+        ReplError("stopped", g_interrupted ? "interrupted" : "more than 1000000 loop passes or macro expansions");
+        return FALSE;
+    }
+    g_repl_steps--;
+    return !g_repl_failed;
+}
+
 static void ReplSkipSpaces(CExprParser *ep) {
     while (*ep->p && isspace((unsigned char)*ep->p)) ep->p++;
 }
 
 static I64 ReplParsePrimary(CExprParser *ep) {
     ReplSkipSpaces(ep);
-    if (!*ep->p || ep->depth > 64) return 0;
+    if (ep->depth > 64) {
+        ReplError("nested too deeply", ep->p);
+        return 0;
+    }
+    if (!*ep->p) return 0;
 
     if (*ep->p == '(') {
         ep->p++;
@@ -211,7 +243,7 @@ static I64 ReplParsePrimary(CExprParser *ep) {
         ep->p += 2;
         I64 val = 0;
         while (*ep->p == '0' || *ep->p == '1') {
-            val = (val << 1) | (*ep->p - '0');
+            val = (I64)(((U64)val << 1) | (U64)(*ep->p - '0'));
             ep->p++;
         }
         return val;
@@ -243,13 +275,22 @@ static I64 ReplParsePrimary(CExprParser *ep) {
 
         const char *mval = ReplGetMacroValue(ident);
         if (mval) {
+            if (!ReplStep()) return 0;
             CExprParser sub_ep = { mval, ep->depth + 1 };
             return ReplParseLogicalOr(&sub_ep);
         }
 
+        ReplSkipSpaces(ep);
+        if (*ep->p == '(') {
+            ReplError("functions cannot be called here", ident);
+            ep->p += strlen(ep->p);
+            return 0;
+        }
         return ReplGetVar((const U8*)ident, 0);
     }
 
+    ReplError("syntax error at", ep->p);
+    ep->p += strlen(ep->p);
     return 0;
 }
 
@@ -257,7 +298,7 @@ static I64 ReplParseUnary(CExprParser *ep) {
     ReplSkipSpaces(ep);
     if (*ep->p == '-' && ep->p[1] != '-') {
         ep->p++;
-        return -ReplParseUnary(ep);
+        return (I64)(0ULL - (U64)ReplParseUnary(ep));
     }
     if (*ep->p == '+' && ep->p[1] != '+') {
         ep->p++;
@@ -286,7 +327,7 @@ static I64 ReplParseMultiplicative(CExprParser *ep) {
                 lhs = (I64)((U64)lhs * (U64)rhs);
             } else if (op == '/') {
                 if (rhs == 0) lhs = 0;
-                else if (lhs == INT64_MIN && rhs == -1) lhs = INT64_MAX;
+                else if (rhs == -1) lhs = (I64)(0ULL - (U64)lhs); /* wraps for INT64_MIN */
                 else lhs = lhs / rhs;
             } else {
                 if (rhs == 0) lhs = 0;
@@ -463,7 +504,10 @@ static I64 ReplParseLogicalOr(CExprParser *ep) {
 static I64 ReplEvalExpr(const U8 *expr) {
     if (!expr) return 0;
     CExprParser ep = { (const char*)expr, 0 };
-    return ReplParseLogicalOr(&ep);
+    I64 val = ReplParseLogicalOr(&ep);
+    ReplSkipSpaces(&ep);
+    if (*ep.p && *ep.p != ';') ReplError("syntax error at", ep.p);
+    return val;
 }
 
 static I64 g_asm_stack[64];
@@ -473,7 +517,7 @@ static I64 g_asm_sp_idx = 0;
  * Evaluates TempleOS inline assembly block: asm { ... }
  */
 static U0 ReplEvalAsm(const char *body) {
-    Print("\033[93m[HolyC Ring-0 Inline Assembly Evaluator]\033[0m\n");
+    ShellPrintOut("\033[93m[HolyC Ring-0 Inline Assembly Evaluator]\033[0m\n");
     char copy[1024];
     strncpy(copy, body, sizeof(copy) - 1);
     copy[sizeof(copy) - 1] = '\0';
@@ -512,7 +556,7 @@ static U0 ReplEvalAsm(const char *body) {
             }
 
             if (strcasecmp(op, "nop") == 0) {
-                Print("  \033[90m0x%08llX:\033[0m \033[96m90                  \033[0m nop\n",
+                ShellPrintOut("  \033[90m0x%08llX:\033[0m \033[96m90                  \033[0m nop\n",
                       (long long)g_asm_cpu.rip);
                 g_asm_cpu.rip += 1;
             } else if (strcasecmp(op, "mov") == 0 && arg1[0] && arg2[0]) {
@@ -520,7 +564,7 @@ static U0 ReplEvalAsm(const char *body) {
                 I64 *src_reg = ReplResolveAsmReg(arg2);
                 I64 val = src_reg ? *src_reg : ReplEvalExpr((const U8*)arg2);
                 if (dst) *dst = val;
-                Print("  \033[90m0x%08llX:\033[0m \033[96m48 c7 c0 %02X %02X %02X %02X\033[0m mov %s, 0x%llX\n",
+                ShellPrintOut("  \033[90m0x%08llX:\033[0m \033[96m48 c7 c0 %02X %02X %02X %02X\033[0m mov %s, 0x%llX\n",
                       (long long)g_asm_cpu.rip,
                       (unsigned int)(val & 0xFF), (unsigned int)((val >> 8) & 0xFF),
                       (unsigned int)((val >> 16) & 0xFF), (unsigned int)((val >> 24) & 0xFF),
@@ -534,25 +578,25 @@ static U0 ReplEvalAsm(const char *body) {
                 I64 *src_reg = ReplResolveAsmReg(arg2);
                 I64 val = src_reg ? *src_reg : ReplEvalExpr((const U8*)arg2);
                 if (dst) {
-                    if (strcasecmp(op, "add") == 0) *dst += val;
-                    else if (strcasecmp(op, "sub") == 0) *dst -= val;
+                    if (strcasecmp(op, "add") == 0) *dst = (I64)((U64)*dst + (U64)val);
+                    else if (strcasecmp(op, "sub") == 0) *dst = (I64)((U64)*dst - (U64)val);
                     else if (strcasecmp(op, "xor") == 0) *dst ^= val;
                     else if (strcasecmp(op, "and") == 0) *dst &= val;
                     else if (strcasecmp(op, "or") == 0) *dst |= val;
-                    else if (strcasecmp(op, "imul") == 0) *dst *= val;
-                    else if (strcasecmp(op, "shl") == 0 && val >= 0 && val < 64) *dst <<= val;
+                    else if (strcasecmp(op, "imul") == 0) *dst = (I64)((U64)*dst * (U64)val);
+                    else if (strcasecmp(op, "shl") == 0 && val >= 0 && val < 64) *dst = (I64)((U64)*dst << val);
                     else if (strcasecmp(op, "shr") == 0 && val >= 0 && val < 64) *dst = (I64)((U64)(*dst) >> val);
                 }
-                Print("  \033[90m0x%08llX:\033[0m \033[96m48 83 c0 %02X         \033[0m %s %s, %s\n",
+                ShellPrintOut("  \033[90m0x%08llX:\033[0m \033[96m48 83 c0 %02X         \033[0m %s %s, %s\n",
                       (long long)g_asm_cpu.rip, (unsigned int)(val & 0xFF), op, arg1, arg2);
                 g_asm_cpu.rip += 4;
             } else if ((strcasecmp(op, "inc") == 0 || strcasecmp(op, "dec") == 0) && arg1[0]) {
                 I64 *dst = ReplResolveAsmReg(arg1);
                 if (dst) {
-                    if (strcasecmp(op, "inc") == 0) (*dst)++;
-                    else (*dst)--;
+                    if (strcasecmp(op, "inc") == 0) *dst = (I64)((U64)*dst + 1);
+                    else *dst = (I64)((U64)*dst - 1);
                 }
-                Print("  \033[90m0x%08llX:\033[0m \033[96m48 ff c0            \033[0m %s %s\n",
+                ShellPrintOut("  \033[90m0x%08llX:\033[0m \033[96m48 ff c0            \033[0m %s %s\n",
                       (long long)g_asm_cpu.rip, op, arg1);
                 g_asm_cpu.rip += 3;
             } else if (strcasecmp(op, "push") == 0 && arg1[0]) {
@@ -560,7 +604,7 @@ static U0 ReplEvalAsm(const char *body) {
                 I64 val = src_reg ? *src_reg : ReplEvalExpr((const U8*)arg1);
                 if (g_asm_sp_idx < 64) g_asm_stack[g_asm_sp_idx++] = val;
                 g_asm_cpu.rsp -= 8;
-                Print("  \033[90m0x%08llX:\033[0m \033[96m50                  \033[0m push %s\n",
+                ShellPrintOut("  \033[90m0x%08llX:\033[0m \033[96m50                  \033[0m push %s\n",
                       (long long)g_asm_cpu.rip, arg1);
                 g_asm_cpu.rip += 1;
             } else if (strcasecmp(op, "pop") == 0 && arg1[0]) {
@@ -568,23 +612,23 @@ static U0 ReplEvalAsm(const char *body) {
                 I64 val = (g_asm_sp_idx > 0) ? g_asm_stack[--g_asm_sp_idx] : 0;
                 if (dst) *dst = val;
                 g_asm_cpu.rsp += 8;
-                Print("  \033[90m0x%08llX:\033[0m \033[96m58                  \033[0m pop %s\n",
+                ShellPrintOut("  \033[90m0x%08llX:\033[0m \033[96m58                  \033[0m pop %s\n",
                       (long long)g_asm_cpu.rip, arg1);
                 g_asm_cpu.rip += 1;
             } else if (strncmp(inst, "int 0x80", 8) == 0) {
-                Print("  \033[90m0x%08llX:\033[0m \033[96mcd 80               \033[0m int 0x80 (syscall dispatch)\n",
+                ShellPrintOut("  \033[90m0x%08llX:\033[0m \033[96mcd 80               \033[0m int 0x80 (syscall dispatch)\n",
                       (long long)g_asm_cpu.rip);
                 g_asm_cpu.rip += 2;
             } else if (strcasecmp(op, "syscall") == 0) {
-                Print("  \033[90m0x%08llX:\033[0m \033[96m0f 05               \033[0m syscall\n",
+                ShellPrintOut("  \033[90m0x%08llX:\033[0m \033[96m0f 05               \033[0m syscall\n",
                       (long long)g_asm_cpu.rip);
                 g_asm_cpu.rip += 2;
             } else if (strcasecmp(op, "ret") == 0) {
-                Print("  \033[90m0x%08llX:\033[0m \033[96mc3                  \033[0m ret\n",
+                ShellPrintOut("  \033[90m0x%08llX:\033[0m \033[96mc3                  \033[0m ret\n",
                       (long long)g_asm_cpu.rip);
                 g_asm_cpu.rip += 1;
             } else {
-                Print("  \033[90m0x%08llX:\033[0m \033[96m90                  \033[0m %s\n",
+                ShellPrintOut("  \033[90m0x%08llX:\033[0m \033[96m90                  \033[0m %s\n",
                       (long long)g_asm_cpu.rip, inst);
                 g_asm_cpu.rip += 1;
             }
@@ -592,58 +636,152 @@ static U0 ReplEvalAsm(const char *body) {
         inst = strtok_r(NULL, ";\n", &saveptr);
     }
 
-    Print("  \033[92mRegisters: RAX=0x%llX RBX=0x%llX RCX=0x%llX RDX=0x%llX RIP=0x%llX\033[0m\n",
+    ShellPrintOut("  \033[92mRegisters: RAX=0x%llX RBX=0x%llX RCX=0x%llX RDX=0x%llX RIP=0x%llX\033[0m\n",
           (long long)g_asm_cpu.rax, (long long)g_asm_cpu.rbx,
           (long long)g_asm_cpu.rcx, (long long)g_asm_cpu.rdx, (long long)g_asm_cpu.rip);
 }
 
 Bool ReplEvalLine(const U8 *raw_line);
 
-static U0 ReplEvalBlock(const char *block_str) {
-    if (!block_str || !*block_str) return;
-    char buf[1024];
-    strncpy(buf, block_str, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
+/* Just past the bracket that closes the one at p ('(' or '{'), skipping quoted text; the end if none does. */
+static const char *ReplSkipBrackets(const char *p) {
+    I64 depth = 0;
+    char quote = 0;
+    for (; *p; ++p) {
+        if (quote) {
+            if (*p == '\\' && p[1]) ++p;
+            else if (*p == quote) quote = 0;
+        } else if (*p == '"' || *p == '\'') quote = *p;
+        else if (*p == '(' || *p == '{') depth++;
+        else if ((*p == ')' || *p == '}') && --depth <= 0) return p + 1;
+    }
+    return p;
+}
 
-    /* Strip outer braces if present */
-    char *p = buf;
+static const char *ReplSkipBlank(const char *p) {
     while (*p && isspace((unsigned char)*p)) p++;
-    if (*p == '{') {
-        p++;
-        char *end_b = strrchr(p, '}');
-        if (end_b) *end_b = '\0';
-    }
+    return p;
+}
 
-    /* Split top-level semicolon statements (respecting quotes and nested braces) */
-    char *stmt_start = p;
-    int brace_depth = 0;
-    int paren_depth = 0;
-    Bool in_quote = FALSE;
+static Bool ReplIsKeyword(const char *p, const char *kw) {
+    size_t n = strlen(kw);
+    return strncmp(p, kw, n) == 0 && !isalnum((unsigned char)p[n]) && p[n] != '_';
+}
 
-    for (char *cur = p; ; ++cur) {
-        char c = *cur;
-        if (c == '"' && (cur == p || *(cur - 1) != '\\')) {
-            in_quote = !in_quote;
-        } else if (!in_quote) {
-            if (c == '{') brace_depth++;
-            else if (c == '}') { if (brace_depth > 0) brace_depth--; }
-            else if (c == '(') paren_depth++;
-            else if (c == ')') { if (paren_depth > 0) paren_depth--; }
-        }
-
-        if ((c == ';' && !in_quote && brace_depth == 0 && paren_depth == 0) || c == '\0') {
-            char saved = *cur;
-            *cur = '\0';
-            char *s = stmt_start;
-            while (*s && isspace((unsigned char)*s)) s++;
-            if (*s) {
-                ReplEvalLine((const U8*)s);
+/* Just past the first statement at p: a block, an if (with its else), a loop, asm { }, or up to a ';'. */
+static const char *ReplStmtEnd(const char *p) {
+    p = ReplSkipBlank(p);
+    if (*p == '{') return ReplSkipBrackets(p);
+    Bool is_if = ReplIsKeyword(p, "if");
+    if (is_if || ReplIsKeyword(p, "while") || ReplIsKeyword(p, "for")) {
+        const char *paren = ReplSkipBlank(p + (is_if ? 2 : *p == 'w' ? 5 : 3));
+        if (*paren == '(') {
+            p = ReplStmtEnd(ReplSkipBrackets(paren));
+            if (is_if) {
+                const char *q = ReplSkipBlank(p);
+                if (ReplIsKeyword(q, "else")) p = ReplStmtEnd(q + 4);
             }
-            *cur = saved;
-            if (c == '\0') break;
-            stmt_start = cur + 1;
+            return p;
         }
     }
+    if (ReplIsKeyword(p, "asm") || ReplIsKeyword(p, "_asm")) {
+        const char *brace = ReplSkipBlank(p + (*p == '_' ? 4 : 3));
+        if (*brace == '{') return ReplSkipBrackets(brace);
+    }
+    while (*p && *p != ';') {
+        if (*p == '"' || *p == '\'') {
+            char quote = *p++;
+            while (*p && *p != quote) p += (*p == '\\' && p[1]) ? 2 : 1;
+            if (*p) p++;
+        } else if (*p == '(' || *p == '{') p = ReplSkipBrackets(p);
+        else p++;
+    }
+    return *p ? p + 1 : p;
+}
+
+/* Runs the statements of a text one after the other. Returns FALSE when one of them was Exit. */
+static Bool ReplEvalBlock(const char *text) {
+    if (!text) return TRUE;
+    const char *p = ReplSkipBlank(text);
+    while (*p && !g_repl_failed) {
+        const char *end = ReplStmtEnd(p);
+        if (*p == '{') {
+            I64 n = Max(end - p - 2, 0); /* without the braces */
+            char *inner = (char*)MAlloc(n + 1);
+            memcpy(inner, p + 1, (size_t)n);
+            inner[n] = '\0';
+            Bool go_on = ReplEvalBlock(inner);
+            Free(inner);
+            if (!go_on) return FALSE;
+        } else if (end - p > 1 || *p != ';') {
+            char *stmt = (char*)MAlloc(end - p + 1);
+            memcpy(stmt, p, (size_t)(end - p));
+            stmt[end - p] = '\0';
+            Bool go_on = ReplEvalLine((const U8*)stmt);
+            Free(stmt);
+            if (!go_on) return FALSE;
+        }
+        p = ReplSkipBlank(end);
+    }
+    return TRUE;
+}
+
+/* A heap copy of the text between two pointers. */
+static char *ReplCopy(const char *from, const char *to) {
+    I64 n = Max(to - from, 0);
+    char *out = (char*)MAlloc(n + 1);
+    memcpy(out, from, (size_t)n);
+    out[n] = '\0';
+    return out;
+}
+
+/* Runs an if, while or for statement; sets *handled when `line` was one. Returns FALSE after Exit. */
+static Bool ReplEvalControl(const char *line, Bool *handled) {
+    Bool is_if = ReplIsKeyword(line, "if");
+    Bool is_while = ReplIsKeyword(line, "while");
+    *handled = is_if || is_while || ReplIsKeyword(line, "for");
+    if (!*handled) return TRUE;
+    const char *paren = ReplSkipBlank(line + (is_if ? 2 : is_while ? 5 : 3));
+    const char *body = ReplSkipBrackets(paren);
+    if (*paren != '(' || body[-1] != ')') {
+        ReplError("syntax error in", line);
+        return TRUE;
+    }
+    char *head = ReplCopy(paren + 1, body - 1);
+    const char *body_end = ReplStmtEnd(body);
+    char *body_text = ReplCopy(body, body_end);
+    Bool go_on = TRUE;
+    if (is_if) {
+        if (ReplEvalExpr((const U8*)head) != 0) go_on = ReplEvalBlock(body_text);
+        else {
+            const char *q = ReplSkipBlank(body_end);
+            if (ReplIsKeyword(q, "else")) go_on = ReplEvalBlock(q + 4);
+        }
+    } else {
+        char *cond = head;
+        char *step = NULL;
+        if (!is_while) {
+            char *s1 = strchr(head, ';');
+            char *s2 = s1 ? strchr(s1 + 1, ';') : NULL;
+            if (!s2) ReplError("for needs (start; condition; step)", head);
+            else {
+                *s1 = '\0';
+                *s2 = '\0';
+                cond = s1 + 1;
+                step = s2 + 1;
+                go_on = ReplEvalLine((const U8*)head);
+            }
+        }
+        while (go_on && !g_repl_failed) {
+            if ((is_while || *ReplSkipBlank(cond)) && ReplEvalExpr((const U8*)cond) == 0) break;
+            if (!ReplStep()) break;
+            go_on = ReplEvalBlock(body_text);
+            if (go_on && step && !g_repl_failed) go_on = ReplEvalLine((const U8*)step);
+        }
+    }
+    Free(head);
+    Free(body_text);
+    return go_on;
 }
 
 /*
@@ -664,7 +802,7 @@ Bool ReplEvalLine(const U8 *raw_line) {
             char name[32], val[64] = "1";
             if (sscanf(cmd + 6, "%31s %63s", name, val) >= 1) {
                 ReplDefineMacro(name, val);
-                Print("\033[90m#define %s %s\033[0m\n", name, val);
+                if (g_repl_echo) ShellPrintOut("\033[90m#define %s %s\033[0m\n", name, val);
             }
             return TRUE;
         } else if (strncmp(cmd, "undef", 5) == 0) {
@@ -700,9 +838,17 @@ Bool ReplEvalLine(const U8 *raw_line) {
         return TRUE;
     }
 
+    /* Control flow holds statements of its own, of any length */
+    Bool handled = FALSE;
+    Bool go_on = ReplEvalControl((const char*)raw_line, &handled);
+    if (handled) return go_on;
+
     U8 line[1024];
+    if (StrLen(raw_line) >= (I64)sizeof(line)) {
+        ReplError("a statement is longer than 1023 characters", (const char*)raw_line);
+        return TRUE;
+    }
     StrNCpy(line, raw_line, sizeof(line) - 1);
-    line[sizeof(line) - 1] = '\0';
 
     /* Strip trailing whitespace and trailing semicolon if not a compound block */
     I64 llen = StrLen(line);
@@ -711,119 +857,6 @@ Bool ReplEvalLine(const U8 *raw_line) {
     }
     if (llen > 0 && line[llen - 1] == ';' && strchr((char*)line, '{') == NULL) {
         line[--llen] = '\0';
-    }
-
-    /* Control flow: if (cond) ... [else ...] */
-    if (strncmp((char*)line, "if", 2) == 0 && (isspace((unsigned char)line[2]) || line[2] == '(')) {
-        char *lp = strchr((char*)line, '(');
-        if (lp) {
-            int pdepth = 1;
-            char *rp = lp + 1;
-            while (*rp && pdepth > 0) {
-                if (*rp == '(') pdepth++;
-                else if (*rp == ')') pdepth--;
-                if (pdepth > 0) rp++;
-            }
-            if (*rp == ')') {
-                char cond_buf[256];
-                size_t clen = rp - (lp + 1);
-                if (clen > 255) clen = 255;
-                strncpy(cond_buf, lp + 1, clen);
-                cond_buf[clen] = '\0';
-
-                char *then_start = rp + 1;
-                while (*then_start && isspace((unsigned char)*then_start)) then_start++;
-
-                char *else_kw = strstr(then_start, "else");
-                char then_buf[512] = "";
-                char else_buf[512] = "";
-                if (else_kw && (else_kw == then_start || isspace((unsigned char)*(else_kw - 1)) || *(else_kw - 1) == '}' || *(else_kw - 1) == ';')) {
-                    size_t tlen = else_kw - then_start;
-                    if (tlen > 511) tlen = 511;
-                    strncpy(then_buf, then_start, tlen);
-                    then_buf[tlen] = '\0';
-                    strncpy(else_buf, else_kw + 4, 511);
-                    else_buf[511] = '\0';
-                } else {
-                    strncpy(then_buf, then_start, 511);
-                    then_buf[511] = '\0';
-                }
-
-                if (ReplEvalExpr((const U8*)cond_buf) != 0) {
-                    ReplEvalBlock(then_buf);
-                } else if (else_buf[0] != '\0') {
-                    ReplEvalBlock(else_buf);
-                }
-                return TRUE;
-            }
-        }
-    }
-
-    /* Control flow: while (cond) ... */
-    if (strncmp((char*)line, "while", 5) == 0 && (isspace((unsigned char)line[5]) || line[5] == '(')) {
-        char *lp = strchr((char*)line, '(');
-        if (lp) {
-            int pdepth = 1;
-            char *rp = lp + 1;
-            while (*rp && pdepth > 0) {
-                if (*rp == '(') pdepth++;
-                else if (*rp == ')') pdepth--;
-                if (pdepth > 0) rp++;
-            }
-            if (*rp == ')') {
-                char cond_buf[256];
-                size_t clen = rp - (lp + 1);
-                if (clen > 255) clen = 255;
-                strncpy(cond_buf, lp + 1, clen);
-                cond_buf[clen] = '\0';
-                char *body_start = rp + 1;
-                int max_iters = 1024;
-                while (max_iters-- > 0 && ReplEvalExpr((const U8*)cond_buf) != 0) {
-                    ReplEvalBlock(body_start);
-                }
-                return TRUE;
-            }
-        }
-    }
-
-    /* Control flow: for (init; cond; step) ... */
-    if (strncmp((char*)line, "for", 3) == 0 && (isspace((unsigned char)line[3]) || line[3] == '(')) {
-        char *lp = strchr((char*)line, '(');
-        if (lp) {
-            int pdepth = 1;
-            char *rp = lp + 1;
-            while (*rp && pdepth > 0) {
-                if (*rp == '(') pdepth++;
-                else if (*rp == ')') pdepth--;
-                if (pdepth > 0) rp++;
-            }
-            if (*rp == ')') {
-                char header[256];
-                size_t hlen = rp - (lp + 1);
-                if (hlen > 255) hlen = 255;
-                strncpy(header, lp + 1, hlen);
-                header[hlen] = '\0';
-
-                char *s1 = strchr(header, ';');
-                char *s2 = s1 ? strchr(s1 + 1, ';') : NULL;
-                if (s1 && s2) {
-                    *s1 = '\0';
-                    *s2 = '\0';
-                    const char *init_stmt = header;
-                    const char *cond_expr = s1 + 1;
-                    const char *step_stmt = s2 + 1;
-                    const char *body_start = rp + 1;
-
-                    if (*init_stmt) ReplEvalLine((const U8*)init_stmt);
-                    int max_iters = 1024;
-                    while (max_iters-- > 0 && (!*cond_expr || ReplEvalExpr((const U8*)cond_expr) != 0)) {
-                        ReplEvalBlock(body_start);
-                        if (*step_stmt) ReplEvalLine((const U8*)step_stmt);
-                    }
-                    return TRUE;
-                }
-            }
-        }
     }
 
     /* Inline Assembly: asm { ... } or _asm { ... } */
@@ -835,6 +868,10 @@ Bool ReplEvalLine(const U8 *raw_line) {
             ReplEvalAsm(brace + 1);
             return TRUE;
         }
+    }
+    if (line[0] != '"' && strchr((char*)line, '{')) {
+        ReplError("not supported by the interpreter (only variables, prints, if, while, for and asm are)", (char*)line);
+        return TRUE;
     }
 
     /* Exit command */
@@ -852,7 +889,7 @@ Bool ReplEvalLine(const U8 *raw_line) {
         return TRUE;
     }
     if (StrCmp(line, "Uptime") == 0) {
-        Print("Uptime: %lld seconds, %lld ticks\n",
+        ShellPrintOut("Uptime: %lld seconds, %lld ticks\n",
               (long long)KernelGetUptimeSec(), (long long)KernelGetTicks());
         return TRUE;
     }
@@ -899,10 +936,10 @@ Bool ReplEvalLine(const U8 *raw_line) {
             int arg_idx = 0;
             for (int i = 0; fmt[i]; ++i) {
                 if (fmt[i] == '\\' && fmt[i + 1] == 'n') {
-                    Print("\n");
+                    ShellPrintOut("\n");
                     i++;
                 } else if (fmt[i] == '\\' && fmt[i + 1] == 't') {
-                    Print("\t");
+                    ShellPrintOut("\t");
                     i++;
                 } else if (fmt[i] == '%' && fmt[i + 1] == '%') {
                     PutChars('%');
@@ -914,11 +951,11 @@ Bool ReplEvalLine(const U8 *raw_line) {
                         i++;
                     }
                     I64 v = (arg_idx < arg_count) ? arg_vals[arg_idx++] : 0;
-                    if (fmt[i] == 'x') Print("%llx", (unsigned long long)v);
-                    else if (fmt[i] == 'X') Print("%llX", (unsigned long long)v);
-                    else if (fmt[i] == 'u') Print("%llu", (unsigned long long)v);
+                    if (fmt[i] == 'x') ShellPrintOut("%llx", (unsigned long long)v);
+                    else if (fmt[i] == 'X') ShellPrintOut("%llX", (unsigned long long)v);
+                    else if (fmt[i] == 'u') ShellPrintOut("%llu", (unsigned long long)v);
                     else if (fmt[i] == 'c') PutChars((int)v);
-                    else Print("%lld", (long long)v);
+                    else ShellPrintOut("%lld", (long long)v);
                 } else {
                     PutChars(fmt[i]);
                 }
@@ -948,24 +985,27 @@ Bool ReplEvalLine(const U8 *raw_line) {
         vname[vlen] = '\0';
         while (vlen > 0 && isspace((unsigned char)vname[vlen - 1])) vname[--vlen] = '\0';
         I64 cur = ReplGetVar((const U8*)vname, 0);
-        I64 next = (p[plen - 1] == '+') ? (cur + 1) : (cur - 1);
+        I64 next = (I64)((U64)cur + (p[plen - 1] == '+' ? 1ULL : ~0ULL));
         ReplSetVar((const U8*)vname, next);
-        Print("\033[90m%s = %lld\033[0m\n", vname, (long long)next);
+        if (g_repl_echo) ShellPrintOut("\033[90m%s = %lld\033[0m\n", vname, (long long)next);
         return TRUE;
     }
 
-    /* Check assignment (=, +=, -=, *=, /=, %=), avoiding ==, !=, <=, >= */
+    /* Check assignment (=, +=, -=, *=, /=, %=, &=, |=, ^=, <<=, >>=), avoiding ==, !=, <=, >= */
     const char *eq = NULL;
     char compound_op = 0;
     for (const char *scan = p; *scan; ++scan) {
         if (*scan == '=') {
             if (scan[1] == '=') { scan++; continue; }
+            if (scan - p >= 2 && (scan[-1] == '<' || scan[-1] == '>') && scan[-2] == scan[-1]) {
+                compound_op = scan[-1]; /* <<= or >>= */
+                eq = scan;
+                break;
+            }
             if (scan > p && (scan[-1] == '!' || scan[-1] == '<' || scan[-1] == '>')) {
                 continue;
             }
-            if (scan > p && (scan[-1] == '+' || scan[-1] == '-' || scan[-1] == '*' || scan[-1] == '/' || scan[-1] == '%')) {
-                compound_op = scan[-1];
-            }
+            if (scan > p && strchr("+-*/%&|^", scan[-1])) compound_op = scan[-1];
             eq = scan;
             break;
         }
@@ -975,62 +1015,166 @@ Bool ReplEvalLine(const U8 *raw_line) {
         char vname[32];
         int vi = 0;
         const char *vp = p;
-        const char *vend = compound_op ? (eq - 1) : eq;
+        const char *vend = !compound_op ? eq : (compound_op == '<' || compound_op == '>') ? eq - 2 : eq - 1;
         while (vp < vend && (isalnum((unsigned char)*vp) || *vp == '_') && vi < 31) {
             vname[vi++] = *vp++;
         }
         vname[vi] = '\0';
+        while (vp < vend && isspace((unsigned char)*vp)) vp++;
+        if (vi == 0 || vp != vend || isdigit((unsigned char)vname[0])) {
+            ReplError("cannot assign to", p);
+            return TRUE;
+        }
         I64 rhs = ReplEvalExpr((const U8*)(eq + 1));
+        if (g_repl_failed) return TRUE;
         I64 val = rhs;
         if (compound_op) {
             I64 cur = ReplGetVar((const U8*)vname, 0);
-            if (compound_op == '+') val = cur + rhs;
-            else if (compound_op == '-') val = cur - rhs;
-            else if (compound_op == '*') val = cur * rhs;
-            else if (compound_op == '/') val = (rhs != 0) ? (cur / rhs) : 0;
-            else if (compound_op == '%') val = (rhs != 0) ? (cur % rhs) : 0;
+            if (compound_op == '+') val = (I64)((U64)cur + (U64)rhs);
+            else if (compound_op == '-') val = (I64)((U64)cur - (U64)rhs);
+            else if (compound_op == '*') val = (I64)((U64)cur * (U64)rhs);
+            else if (compound_op == '/') val = rhs == 0 ? 0 : rhs == -1 ? (I64)(0ULL - (U64)cur) : cur / rhs;
+            else if (compound_op == '%') val = (rhs == 0 || rhs == -1) ? 0 : cur % rhs;
+            else if (compound_op == '&') val = cur & rhs;
+            else if (compound_op == '|') val = cur | rhs;
+            else if (compound_op == '^') val = cur ^ rhs;
+            else if (compound_op == '<') val = (I64)((U64)cur << (rhs & 63));
+            else if (compound_op == '>') val = cur >> (rhs & 63);
         }
         ReplSetVar((const U8*)vname, val);
-        Print("\033[90m%s = %lld\033[0m\n", vname, (long long)val);
+        if (g_repl_echo) ShellPrintOut("\033[90m%s = %lld\033[0m\n", vname, (long long)val);
         return TRUE;
     }
 
+    /* A declaration without a value: I64 x; */
+    if (p != (const char*)line && (isalpha((unsigned char)*p) || *p == '_')) {
+        const char *q = p;
+        while (isalnum((unsigned char)*q) || *q == '_') q++;
+        if (!*q && q - p < 32) {
+            ReplSetVar((const U8*)p, 0);
+            return TRUE;
+        }
+    }
+
     /* If it's an expression, evaluate and print */
-    I64 eval_res = ReplEvalExpr((const U8*)line);
-    Print("\033[92m%lld\033[0m\n", (long long)eval_res);
+    I64 eval_res = ReplEvalExpr((const U8*)p);
+    if (g_repl_failed) return TRUE;
+    ShellPrintOut("\033[92m%lld\033[0m\n", (long long)eval_res);
     return TRUE;
 }
 
-U0 HolyCEvalString(const char *code) {
-    if (!code || !*code) return;
-    ReplInitVars();
-    ReplEvalBlock(code);
+/* Blanks out comments, keeping line breaks and quoted text. */
+static U0 ReplStripComments(char *p) {
+    char quote = 0;
+    for (; *p; ++p) {
+        if (quote) {
+            if (*p == '\\' && p[1]) ++p;
+            else if (*p == quote || *p == '\n') quote = 0;
+        } else if (*p == '"' || *p == '\'') quote = *p;
+        else if (p[0] == '/' && p[1] == '/') {
+            while (*p && *p != '\n') *p++ = ' ';
+            if (!*p) return;
+        } else if (p[0] == '/' && p[1] == '*') {
+            while (*p && !(p[0] == '*' && p[1] == '/')) {
+                if (*p != '\n') *p = ' ';
+                p++;
+            }
+            if (!*p) return;
+            p[0] = p[1] = ' ';
+        }
+    }
 }
 
-U0 HolyCRunScript(const U8 *path) {
-    CTask *t = TaskGetCurrent();
-    const U8 *cwd = t ? t->cwd : (const U8*)"/";
-    I64 fd = VFSOpen(path, cwd, O_RDONLY);
-    if (fd < 0) {
-        Print("\033[91mError: Cannot open HolyC script '%s'\033[0m\n", path);
-        return;
+/* Whether the statements in `s` are complete: every bracket closed and nothing left after the last ';' or '}'. */
+static Bool ReplIsComplete(const char *s) {
+    const char *p = ReplSkipBlank(s);
+    while (*p) {
+        const char *end = ReplStmtEnd(p);
+        const char *last = end;
+        while (last > p && isspace((unsigned char)last[-1])) last--;
+        I64 depth = 0;
+        char quote = 0;
+        for (const char *q = p; q < end; ++q) {
+            if (quote) {
+                if (*q == '\\' && q[1]) ++q;
+                else if (*q == quote) quote = 0;
+            } else if (*q == '"' || *q == '\'') quote = *q;
+            else if (*q == '(' || *q == '{') depth++;
+            else if (*q == ')' || *q == '}') depth--;
+        }
+        if (depth > 0) return FALSE;
+        if (last == p || (last[-1] != ';' && last[-1] != '}')) return FALSE;
+        p = ReplSkipBlank(end);
     }
+    return TRUE;
+}
 
-    U8 chunk[8192];
-    I64 bytes_read = VFSRead(fd, chunk, sizeof(chunk) - 1);
-    VFSClose(fd);
-    if (bytes_read <= 0) {
-        Print("\033[90m[Empty script]\033[0m\n");
-        return;
+/*
+ * Runs HolyC source text. Lines are gathered until their statements are complete, so blocks may span lines; a
+ * line that is not finished with ';' still runs when the next one starts a new statement at the top level.
+ */
+static I64 ReplRunText(char *text) {
+    g_repl_failed = FALSE;
+    g_repl_steps = REPL_MAX_STEPS;
+    ReplStripComments(text);
+    char *start = text;
+    char *line = text;
+    Bool go_on = TRUE;
+    while (*line && go_on && !g_repl_failed) {
+        char *nl = strchr(line, '\n');
+        char *next = nl ? nl + 1 : line + strlen(line);
+        const char *first = ReplSkipBlank(line);
+        if (start == line && *first == '#') {
+            if (nl) *nl = '\0';
+            ReplEvalLine((const U8*)first);
+            line = start = next;
+            continue;
+        }
+        char saved = *next;
+        *next = '\0';
+        Bool ready = ReplIsComplete(start);
+        if (!ready) { /* a line without its ';' that holds no open bracket is a statement of its own */
+            const char *p = start;
+            while (*p && *p != '{' && *p != '(') p++;
+            ready = !*p;
+        }
+        *next = saved;
+        if (ready && ReplIsKeyword(ReplSkipBlank(next), "else")) ready = FALSE;
+        if (ready || !*next) {
+            *next = '\0';
+            if (g_preproc_active) go_on = ReplEvalBlock(start);
+            *next = saved;
+            start = next;
+        }
+        line = next;
     }
-    chunk[bytes_read] = '\0';
+    return g_repl_failed ? 1 : 0;
+}
 
-    char *saveptr = NULL;
-    char *line = strtok_r((char*)chunk, "\r\n", &saveptr);
-    while (line) {
-        ReplEvalLine((const U8*)line);
-        line = strtok_r(NULL, "\r\n", &saveptr);
+/* Both return 0, or 1 when a statement could not be run. */
+I64 HolyCEvalString(const char *code) {
+    if (!code || !*code) return 0;
+    ReplInitVars();
+    char *copy = ReplCopy(code, code + strlen(code));
+    I64 res = ReplRunText(copy);
+    Free(copy);
+    return res;
+}
+
+I64 HolyCRunScript(const U8 *path) {
+    I64 fd = SysOpen(path, O_RDONLY);
+    I64 len = fd;
+    U8 *text = fd < 0 ? NULL : SysReadAll(fd, &len);
+    if (fd >= 0) SysClose(fd);
+    if (!text) {
+        Print("\033[91mError: Cannot open HolyC script '%s': %s\033[0m\n", path, KErrStr(len));
+        return 1;
     }
+    I64 res = 0;
+    if (len == 0) Print("\033[90m[Empty script]\033[0m\n");
+    else res = ReplRunText((char*)text);
+    Free(text);
+    return res;
 }
 
 U0 HolyCRepl() {
@@ -1040,15 +1184,19 @@ U0 HolyCRepl() {
     Print("\033[90mType HolyC statements, \"String\\n\";, God;, or Exit;\033[0m\n");
     Print("\033[93m====================================================\033[0m\n");
 
-    U8 line[256];
+    U8 line[1024];
     while (1) {
         I64 n = TermReadLine(line, sizeof(line), (const U8*)"\033[95mHolyC>\033[0m ");
         if (n < 0) break;
         if (n == 0) continue;
-        if (!ReplEvalLine(line)) {
-            break;
-        }
+        g_repl_failed = FALSE;
+        g_repl_steps = REPL_MAX_STEPS;
+        g_repl_echo = TRUE;
+        if (line[0] == '#') ReplEvalLine(line);
+        else if (g_preproc_active && !ReplEvalBlock((const char*)line)) break;
+        g_repl_echo = FALSE;
     }
+    g_repl_echo = FALSE;
     Print("\033[90m[Exited HolyC REPL]\033[0m\n");
 }
 

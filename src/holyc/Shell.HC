@@ -14,18 +14,21 @@
 #include "GodWords.HC"
 #include "Editor.HC"
 #include "HolyC_Repl.HC"
+#include "Disk.HC"
 
-#define MAX_ARGS 32
-#define MAX_ENV_VARS 64
+#include <regex.h>
+#include <sys/resource.h>
+
+#define MAX_ARGS 65536   /* words of one command; more is an error */
+#define MAX_ENV_VARS 256
 
 class CEnvVar {
     char key[64];
-    char val[MAX_PATH_LEN];
+    char *val; /* heap */
 };
 
 static CEnvVar g_env_vars[MAX_ENV_VARS];
 static I64 g_env_count = 0;
-static I64 g_last_exit_code = 0;
 static U8 g_oldpwd[MAX_PATH_LEN] = "/home/terry";
 
 /* Command substitution nesting ($(...) inside $(...)), capped so a runaway expansion cannot exhaust the stack. */
@@ -73,43 +76,56 @@ static CShellFunc g_funcs[MAX_SHELL_FUNCS];
 static I64 g_func_count = 0;
 static I64 g_func_depth = 0;
 
+/* Compound commands that are part of a pipeline or redirected, while they run (see ShellRunWithBlocks) */
+#define MAX_BLOCKS 256
+static char *g_blocks[MAX_BLOCKS];
+static I64 g_block_count = 0;
+
 /* Depth of for/while/if bodies being run; their commands are not added to the history again. */
 static I64 g_compound_depth = 0;
 
 I64 ShellExecuteCommand(I64 argc, char **argv);
 I64 ShellExecuteCommandLine(char *line);
+I64 ShellRunLogicalLine(char *line);
 static I64 ShellRunScriptText(char *buf, const char *name);
 static I64 ShellCallFunction(I64 idx, I64 argc, char **argv);
 static I64 ShellRunBody(char *body);
+static char *ShellExpandWord(const char *in);
+static char *ShellExpandString(const char *in);
+static Bool ShellIsAssignment(const char *word);
+static char *ShellFindUnquoted(char *s, const char *needle);
+static char *ShellFindKeyword(char *s, const char *kw, Bool after_for);
+static Bool ShellGlobMatch(const char *p, const char *s);
+static char *HolyCStrDup(const char *s);
 
 #define MAX_ALIASES 32
 
 class CAlias {
     char name[32];
-    char value[128];
+    char value[1024];
     Bool active;
 };
 
 static CAlias g_aliases[MAX_ALIASES];
 static I64 g_alias_count = 0;
 
-U0 ShellSetAlias(const char *name, const char *val) {
-    if (!name || !*name || !val) return;
+/* Returns FALSE when the alias does not fit. */
+Bool ShellSetAlias(const char *name, const char *val) {
+    if (!name || !*name || !val) return FALSE;
+    if (strlen(name) >= sizeof(g_aliases[0].name) || strlen(val) >= sizeof(g_aliases[0].value)) return FALSE;
+    I64 slot = -1;
+    for (I64 i = MAX_ALIASES - 1; i >= 0; --i) {
+        if (!g_aliases[i].active) slot = i;
+    }
     for (I64 i = 0; i < g_alias_count; ++i) {
-        if (g_aliases[i].active && strcmp(g_aliases[i].name, name) == 0) {
-            strncpy(g_aliases[i].value, val, sizeof(g_aliases[i].value) - 1);
-            return;
-        }
+        if (g_aliases[i].active && strcmp(g_aliases[i].name, name) == 0) slot = i;
     }
-    for (I64 i = 0; i < MAX_ALIASES; ++i) {
-        if (!g_aliases[i].active) {
-            strncpy(g_aliases[i].name, name, sizeof(g_aliases[i].name) - 1);
-            strncpy(g_aliases[i].value, val, sizeof(g_aliases[i].value) - 1);
-            g_aliases[i].active = TRUE;
-            if (i >= g_alias_count) g_alias_count = i + 1;
-            return;
-        }
-    }
+    if (slot < 0) return FALSE;
+    strcpy(g_aliases[slot].name, name);
+    strcpy(g_aliases[slot].value, val);
+    g_aliases[slot].active = TRUE;
+    if (slot >= g_alias_count) g_alias_count = slot + 1;
+    return TRUE;
 }
 
 const char *ShellGetAlias(const char *name) {
@@ -122,14 +138,14 @@ const char *ShellGetAlias(const char *name) {
     return NULL;
 }
 
-U0 ShellRemoveAlias(const char *name) {
-    if (!name) return;
+Bool ShellRemoveAlias(const char *name) {
     for (I64 i = 0; i < g_alias_count; ++i) {
         if (g_aliases[i].active && strcmp(g_aliases[i].name, name) == 0) {
             g_aliases[i].active = FALSE;
-            return;
+            return TRUE;
         }
     }
+    return FALSE;
 }
 
 U0 ShellInitAliases() {
@@ -146,19 +162,22 @@ U0 ShellInitAliases() {
 
 U0 ShellSetEnv(const char *key, const char *val) {
     if (!key || !*key) return;
+    char *copy = HolyCStrDup(val ? val : ""); /* first: val may be the variable's own old value */
     for (I64 i = 0; i < g_env_count; ++i) {
         if (strcmp(g_env_vars[i].key, key) == 0) {
-            if (val) StrNCpy((U8*)g_env_vars[i].val, (const U8*)val, MAX_PATH_LEN - 1);
-            else g_env_vars[i].val[0] = '\0';
+            Free(g_env_vars[i].val);
+            g_env_vars[i].val = copy;
             return;
         }
     }
-    if (g_env_count < MAX_ENV_VARS) {
-        StrNCpy((U8*)g_env_vars[g_env_count].key, (const U8*)key, 63);
-        if (val) StrNCpy((U8*)g_env_vars[g_env_count].val, (const U8*)val, MAX_PATH_LEN - 1);
-        else g_env_vars[g_env_count].val[0] = '\0';
-        g_env_count++;
+    if (g_env_count >= MAX_ENV_VARS || strlen(key) >= sizeof(g_env_vars[0].key)) {
+        Print("holysh: %s: %s\n", key, g_env_count >= MAX_ENV_VARS ? "too many variables" : "the name is longer than 63 characters");
+        Free(copy);
+        g_last_exit_code = 1;
+        return;
     }
+    strcpy(g_env_vars[g_env_count].key, key);
+    g_env_vars[g_env_count++].val = copy;
 }
 
 const char *ShellGetEnv(const char *key) {
@@ -187,6 +206,7 @@ U0 ShellUnsetEnv(const char *key) {
     if (!key) return;
     for (I64 i = 0; i < g_env_count; ++i) {
         if (strcmp(g_env_vars[i].key, key) == 0) {
+            Free(g_env_vars[i].val);
             for (I64 j = i; j + 1 < g_env_count; ++j) g_env_vars[j] = g_env_vars[j + 1];
             g_env_count--;
             return;
@@ -207,112 +227,235 @@ U0 ShellInitEnv() {
     ShellSetEnv("EDITOR", "ed");
 }
 
-static inline U0 ShellPrintOut(const char *fmt, ...) {
-    char buf[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-    SysWrite(STDOUT_FILENO, (const U8*)buf, strlen(buf));
+
+/* A whole decimal number, or FALSE. */
+static Bool ShellParseInt(const char *s, I64 *out) {
+    if (!s || !(isdigit((unsigned char)*s) || ((*s == '-' || *s == '+') && isdigit((unsigned char)s[1])))) return FALSE;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(s, &end, 10);
+    if (*end || errno == ERANGE) return FALSE;
+    *out = v;
+    return TRUE;
+}
+
+/* Like ShellParseInt; a bad number is reported with the command's name and gives status `status`. */
+static Bool ShellNumberArg(const char *cmd, const char *s, I64 *out, I64 status) {
+    if (ShellParseInt(s, out)) return TRUE;
+    Print("%s: '%s' is not a number\n", cmd, s ? s : "");
+    g_last_exit_code = status;
+    return FALSE;
+}
+
+/* A growing heap string. Text past SHELL_TEXT_MAX is an error, so a runaway expansion cannot take all memory. */
+#define SHELL_TEXT_MAX (16LL * 1024 * 1024)
+
+class CShellText {
+    char *text;
+    I64 len;
+    I64 cap;
+};
+
+static U0 ShellAppendN(CShellText *b, const char *text, I64 n) {
+    if (b->len + n > SHELL_TEXT_MAX) {
+        if (!g_expand_failed) Print("holysh: an expansion is longer than 16 MiB\n");
+        g_expand_failed = TRUE;
+        return;
+    }
+    if (b->len + n + 1 > b->cap) {
+        I64 cap = Max(b->cap * 2, 64);
+        while (b->len + n + 1 > cap) cap *= 2;
+        char *grown = (char*)MAlloc(cap);
+        MemCpy(grown, b->text, b->len);
+        Free(b->text);
+        b->text = grown;
+        b->cap = cap;
+    }
+    MemCpy(b->text + b->len, text, n);
+    b->len += n;
+    b->text[b->len] = '\0';
+}
+
+static U0 ShellAppend(CShellText *b, const char *text) {
+    ShellAppendN(b, text, (I64)strlen(text));
+}
+
+/* ---------- Helpers for the built-in commands ---------- */
+
+static const char *ShellUserById(I64 uid) {
+    if (uid == 0) return "root";
+    if (uid == 777) return "god";
+    if (uid == 1000) return "terry";
+    static char num[24];
+    snprintf(num, sizeof(num), "%lld", (long long)uid);
+    return num;
+}
+
+static const char *ShellUserName() {
+    return ShellUserById(TaskGetCurrent()->uid);
+}
+
+/*
+ * The whole text of a file, or of standard input for NULL and "-", as a heap string the caller frees. Reports a
+ * failure under the command's name, sets the status to 1 and returns NULL.
+ */
+static char *ShellReadInput(const char *cmd, const char *file, I64 *len) {
+    Bool use_stdin = !file || strcmp(file, "-") == 0;
+    I64 fd = use_stdin ? STDIN_FILENO : SysOpen((const U8*)file, O_RDONLY);
+    *len = fd;
+    U8 *text = fd < 0 ? NULL : SysReadAll(fd, len);
+    if (!use_stdin && fd >= 0) SysClose(fd);
+    if (!text) {
+        if (!g_interrupted) Print("%s: %s: %s\n", cmd, use_stdin ? "standard input" : file, KErrStr(*len));
+        *len = 0;
+        g_last_exit_code = 1;
+    }
+    return (char*)text;
+}
+
+/* The end of the line at `line` (its newline, or `stop` when the text ends without one), or NULL after the last. */
+static char *ShellNextLine(char *line, char *stop) {
+    if (line >= stop) return NULL;
+    char *nl = (char*)memchr(line, '\n', (size_t)(stop - line));
+    return nl ? nl : stop;
+}
+
+static int ShellLsCompare(const void *a, const void *b) {
+    return strcmp((const char*)(*(CVFSInode *const *)a)->name, (const char*)(*(CVFSInode *const *)b)->name);
+}
+
+/* One entry of ls. `full_line` puts a name on a line of its own even on a terminal. */
+static U0 ShellLsEntry(CVFSInode *node, const char *name, Bool opt_l, Bool to_tty, Bool full_line) {
+    const char *on = "", *off = "";
+    char type_char = '-';
+    if (node->type == VFS_DIRECTORY) { type_char = 'd'; on = "\033[96m"; }
+    else if (node->type == VFS_CHARDEV) { type_char = 'c'; on = "\033[93m"; }
+    else if (node->type == VFS_PIPE) { type_char = 'p'; on = "\033[95m"; }
+    else if (node->type == VFS_SYMLINK) { type_char = 'l'; on = "\033[95m"; }
+    else if (StrFind((const U8*)name, (const U8*)".HC") != NULL) on = "\033[92m";
+    if (!to_tty) on = "";
+    else if (*on) off = "\033[0m";
+
+    if (!opt_l) {
+        ShellPrintOut("%s%s%s%s", on, name, off, to_tty && !full_line ? "  " : "\n");
+        return;
+    }
+    char mode[10];
+    for (I64 i = 0; i < 9; ++i) mode[i] = (node->permissions & (0400 >> i)) ? "rwxrwxrwx"[i] : '-';
+    if (node->permissions & 01000) mode[8] = mode[8] == 'x' ? 't' : 'T';
+    mode[9] = '\0';
+    char when[32];
+    time_t mtime = (time_t)node->mtime;
+    strftime(when, sizeof(when), "%b %e %H:%M", gmtime(&mtime));
+    char owner[24];
+    snprintf(owner, sizeof(owner), "%s", ShellUserById(node->uid));
+    ShellPrintOut("%c%s 1 %-6s %-6s %8lld %s %s%s%s", type_char, mode, owner, ShellUserById(node->gid),
+                  (long long)node->size, when, on, name, off);
+    if (node->type == VFS_SYMLINK) ShellPrintOut(" -> %.*s", (int)node->size, (const char*)node->data);
+    ShellPrintOut("\n");
+}
+
+/* The job named by "%N" or "N", or the newest one without an argument; reports a missing one. */
+static CJob *ShellFindJob(const char *cmd, I64 argc, char **argv) {
+    CJob *j = NULL;
+    if (argc > 1) {
+        I64 id = 0;
+        if (ShellParseInt(argv[1][0] == '%' ? argv[1] + 1 : argv[1], &id)) j = JobGet(id);
+    } else {
+        for (I64 i = 0; i < MAX_JOBS; ++i) {
+            if (g_jobs[i].active && (!j || g_jobs[i].job_id > j->job_id)) j = &g_jobs[i];
+        }
+    }
+    if (!j) {
+        Print("%s: %s: no such job\n", cmd, argc > 1 ? argv[1] : "current");
+        g_last_exit_code = 1;
+    }
+    return j;
 }
 
 /*
  * Built-in Command: ls
  */
 U0 ShellCmdLs(I64 argc, char **argv) {
-    CTask *t = TaskGetCurrent();
-    const U8 *target_path = ".";
     Bool opt_l = FALSE;
     Bool opt_a = FALSE;
+    Bool opt_d = FALSE;
+    I64 paths = 0;
 
     for (I64 i = 1; i < argc; ++i) {
-        if (argv[i][0] == '-') {
-            for (I64 j = 1; argv[i][j]; ++j) {
-                if (argv[i][j] == 'l') opt_l = TRUE;
-                if (argv[i][j] == 'a') opt_a = TRUE;
+        if (argv[i][0] != '-' || !argv[i][1]) {
+            paths++;
+            continue;
+        }
+        for (I64 j = 1; argv[i][j]; ++j) {
+            if (argv[i][j] == 'l') opt_l = TRUE;
+            else if (argv[i][j] == 'a') opt_a = TRUE;
+            else if (argv[i][j] == 'd') opt_d = TRUE;
+            else if (argv[i][j] != '1') {
+                Print("ls: invalid option -- '%c'\n", argv[i][j]);
+                g_last_exit_code = 2;
+                return;
             }
-        } else {
-            target_path = (const U8*)argv[i];
         }
     }
 
-    I64 inum = VFSResolvePath(target_path, t ? t->cwd : (const U8*)"/");
-    if (inum < 0) {
-        Print("ls: cannot access '%s': No such file or directory\n", target_path);
-        g_last_exit_code = 2;
-        return;
-    }
-
-    CVFSInode *node = VFSGetInode(inum);
-    if (!node) return;
-
-    if (node->type != VFS_DIRECTORY) {
-        /* Single file */
-        Print("%s\n", node->name);
-        return;
-    }
-
-    for (I64 i = 0; i < node->num_children; ++i) {
-        I64 cinum = node->children[i];
-        CVFSInode *child = VFSGetInode(cinum);
-        if (!child) continue;
-
-        if (!opt_a && child->name[0] == '.') continue;
-
-        if (opt_l) {
-            char type_char = '-';
-            const char *color_code = "\033[0m";
-            if (child->type == VFS_DIRECTORY) { type_char = 'd'; color_code = "\033[96m"; }
-            else if (child->type == VFS_CHARDEV) { type_char = 'c'; color_code = "\033[93m"; }
-            else if (child->type == VFS_PIPE) { type_char = 'p'; color_code = "\033[95m"; }
-            else if (child->type == VFS_PROC) { type_char = 'r'; color_code = "\033[92m"; }
-            else if (StrFind(child->name, (const U8*)".HC") != NULL) { color_code = "\033[92m"; }
-
-            Print("%crwxr-xr-x  1 terry  wheel %6lld Oct 24 %s%s\033[0m\n",
-                  type_char, (long long)child->size, color_code, child->name);
-        } else {
-            const char *color_code = "\033[0m";
-            if (child->type == VFS_DIRECTORY) color_code = "\033[96m";
-            else if (child->type == VFS_CHARDEV) color_code = "\033[93m";
-            else if (child->type == VFS_PIPE) color_code = "\033[95m";
-            else if (StrFind(child->name, (const U8*)".HC") != NULL) color_code = "\033[92m";
-
-            Print("%s%s\033[0m  ", color_code, child->name);
+    /* Colours and several names on a line are for the terminal; a pipe or file gets one plain name per line */
+    Bool to_tty = ShellStdoutIsTty();
+    I64 shown = 0;
+    for (I64 i = 1; i < argc || paths == 0; ++i) {
+        const char *path = paths == 0 ? "." : argv[i];
+        if (paths > 0 && path[0] == '-' && path[1]) continue;
+        CTask *t = TaskGetCurrent();
+        SysEnter(t);
+        I64 inum = SysLeave(VFSResolvePathEx((const U8*)path, t->cwd, !opt_l && !opt_d));
+        CVFSInode *node = VFSGetInode(inum);
+        if (node && node->type == VFS_DIRECTORY && !opt_d && !(VFSAccessBits(node, t->uid, t->gid) & 4)) {
+            inum = -K_EACCES;
+            node = NULL;
         }
+        if (!node) {
+            Print("ls: cannot access '%s': %s\n", path, KErrStr(inum));
+            g_last_exit_code = 2;
+        } else if (node->type != VFS_DIRECTORY || opt_d) {
+            ShellLsEntry(node, path, opt_l, to_tty, TRUE);
+        } else {
+            if (paths > 1) ShellPrintOut("%s%s:\n", shown ? "\n" : "", path);
+            CVFSInode **list = (CVFSInode**)MAlloc((node->num_children + 1) * (I64)sizeof(CVFSInode*));
+            I64 count = 0;
+            for (I64 c = 0; c < node->num_children; ++c) {
+                CVFSInode *child = VFSGetInode(node->children[c]);
+                if (child && (opt_a || child->name[0] != '.')) list[count++] = child;
+            }
+            qsort(list, (size_t)count, sizeof(CVFSInode*), ShellLsCompare);
+            for (I64 c = 0; c < count; ++c) ShellLsEntry(list[c], (const char*)list[c]->name, opt_l, to_tty, FALSE);
+            if (!opt_l && to_tty) ShellPrintOut("\n");
+            Free(list);
+        }
+        shown++;
+        if (paths == 0) break;
     }
-    if (!opt_l) Print("\n");
 }
 
 /*
  * Built-in Command: cat
  */
 U0 ShellCmdCat(I64 argc, char **argv) {
-    if (argc < 2) {
-        /* Read from STDIN */
-        U8 buf[256];
-        I64 n;
-        while ((n = SysRead(STDIN_FILENO, buf, sizeof(buf) - 1)) > 0) {
-            buf[n] = '\0';
-            SysWrite(STDOUT_FILENO, buf, n);
+    for (I64 i = 1; i < argc || i == 1; ++i) {
+        Bool use_stdin = argc < 2 || strcmp(argv[i], "-") == 0;
+        I64 fd = use_stdin ? STDIN_FILENO : SysOpen((const U8*)argv[i], O_RDONLY);
+        I64 n = fd;
+        if (fd >= 0) {
+            U8 buf[4096];
+            while ((n = SysRead(fd, buf, sizeof(buf))) > 0) {
+                if (!ShellOut((const char*)buf, n)) break; /* already reported */
+            }
+            if (!use_stdin) SysClose(fd);
         }
-        return;
-    }
-
-    for (I64 i = 1; i < argc; ++i) {
-        I64 fd = SysOpen((const U8*)argv[i], O_RDONLY);
-        if (fd < 0) {
-            Print("cat: %s: No such file or directory\n", argv[i]);
+        if (n < 0) {
+            Print("cat: %s: %s\n", use_stdin ? "-" : argv[i], KErrStr(n));
             g_last_exit_code = 1;
-            continue;
         }
-
-        U8 buf[1024];
-        I64 n;
-        while ((n = SysRead(fd, buf, sizeof(buf) - 1)) > 0) {
-            buf[n] = '\0';
-            SysWrite(STDOUT_FILENO, buf, n);
-        }
-        SysClose(fd);
+        if (g_out_failed) return;
     }
 }
 
@@ -330,12 +473,12 @@ U0 ShellCmdEcho(I64 argc, char **argv) {
     for (I64 i = start; i < argc; ++i) {
         const char *arg = argv[i]; /* already expanded by the shell */
 
-        SysWrite(STDOUT_FILENO, (const U8*)arg, StrLen((const U8*)arg));
+        if (!ShellOut(arg, StrLen((const U8*)arg))) return;
         if (i + 1 < argc) {
-            SysWrite(STDOUT_FILENO, (const U8*)" ", 1);
+            ShellOut(" ", 1);
         }
     }
-    if (newline) SysWrite(STDOUT_FILENO, (const U8*)"\n", 1);
+    if (newline) ShellOut("\n", 1);
     g_last_exit_code = 0;
 }
 
@@ -347,7 +490,7 @@ U0 ShellCmdPs(I64 argc, char **argv) {
     for (I64 i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--json") == 0) json_mode = TRUE;
     }
-    U8 buf[4096];
+    U8 buf[16384];
     I64 n = json_mode ? TaskFormatProcTasksJson(buf, sizeof(buf)) : TaskFormatProcTasks(buf, sizeof(buf));
     if (n > 0) {
         ShellPrintOut("%s", buf);
@@ -361,26 +504,27 @@ U0 ShellCmdPs(I64 argc, char **argv) {
 U0 ShellCmdCd(I64 argc, char **argv) {
     CTask *t = TaskGetCurrent();
     U8 current_dir[MAX_PATH_LEN];
-    if (t) StrNCpy(current_dir, t->cwd, MAX_PATH_LEN - 1);
-    else StrCpy(current_dir, "/");
+    StrCpy(current_dir, t->cwd);
 
-    const char *target = "/home/terry";
-    if (argc < 2) {
-        target = "/home/terry";
-    } else if (strcmp(argv[1], "~") == 0) {
-        target = "/home/terry";
-    } else if (strcmp(argv[1], "-") == 0) {
+    if (argc > 2) {
+        Print("cd: too many arguments\n");
+        g_last_exit_code = 1;
+        return;
+    }
+    const char *home = ShellGetEnv("HOME");
+    if (!home || !*home) home = "/";
+    const char *target = argc < 2 ? home : argv[1];
+    if (strcmp(target, "-") == 0) {
         target = (const char*)g_oldpwd;
-        Print("%s\n", target);
-    } else {
-        target = argv[1];
+        ShellPrintOut("%s\n", target);
     }
 
-    if (SysChdir((const U8*)target) < 0) {
-        Print("cd: %s: No such file or directory\n", target);
+    I64 err = SysChdir((const U8*)target);
+    if (err < 0) {
+        Print("cd: %s: %s\n", target, KErrStr(err));
         g_last_exit_code = 1;
     } else {
-        StrNCpy(g_oldpwd, current_dir, MAX_PATH_LEN - 1);
+        StrCpy(g_oldpwd, current_dir);
         g_last_exit_code = 0;
     }
 }
@@ -398,14 +542,58 @@ U0 ShellCmdPwd(I64 argc, char **argv) {
  * Built-in Command: mkdir
  */
 U0 ShellCmdMkdir(I64 argc, char **argv) {
-    if (argc < 2) {
+    Bool parents = FALSE;
+    I64 made = 0;
+    for (I64 i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-p") == 0) {
+            parents = TRUE;
+            continue;
+        }
+        if (argv[i][0] == '-') {
+            Print("mkdir: invalid option '%s'\n", argv[i]);
+            g_last_exit_code = 1;
+            return;
+        }
+        made++;
+        I64 err = 0;
+        if (parents) {
+            for (char *p = argv[i] + 1; argv[i][0] && *p && err >= 0; ++p) {
+                if (*p != '/') continue;
+                *p = '\0';
+                err = SysMkdir((const U8*)argv[i]);
+                if (err == -K_EEXIST) err = 0; /* a file in the way fails at the next component */
+                *p = '/';
+            }
+        }
+        if (err >= 0) err = SysMkdir((const U8*)argv[i]);
+        if (err == -K_EEXIST && parents) {
+            CKernelStat st;
+            if (SysStat((const U8*)argv[i], &st) == 0 && (st.st_mode & 0170000) == 0040000) err = 0;
+        }
+        if (err < 0) {
+            Print("mkdir: cannot create directory '%s': %s\n", argv[i], KErrStr(err));
+            g_last_exit_code = 1;
+        }
+    }
+    if (made == 0) {
         Print("mkdir: missing operand\n");
+        g_last_exit_code = 1;
+    }
+}
+
+/*
+ * Built-in Command: rmdir
+ */
+U0 ShellCmdRmdir(I64 argc, char **argv) {
+    if (argc < 2) {
+        Print("rmdir: missing operand\n");
         g_last_exit_code = 1;
         return;
     }
     for (I64 i = 1; i < argc; ++i) {
-        if (SysMkdir((const U8*)argv[i]) < 0) {
-            Print("mkdir: cannot create directory '%s'\n", argv[i]);
+        I64 err = SysRmdir((const U8*)argv[i]);
+        if (err < 0) {
+            Print("rmdir: failed to remove '%s': %s\n", argv[i], KErrStr(err));
             g_last_exit_code = 1;
         }
     }
@@ -422,9 +610,12 @@ U0 ShellCmdTouch(I64 argc, char **argv) {
     }
     for (I64 i = 1; i < argc; ++i) {
         I64 fd = SysOpen((const U8*)argv[i], O_CREAT | O_WRONLY);
-        if (fd >= 0) SysClose(fd);
-        else {
-            Print("touch: cannot touch '%s'\n", argv[i]);
+        if (fd >= 0) {
+            CVFSInode *node = VFSGetInode(g_open_files[TaskGetCurrent()->fd_table[fd]].inode_num);
+            node->mtime = node->atime = GetTimestampMs() / 1000;
+            SysClose(fd);
+        } else {
+            Print("touch: cannot touch '%s': %s\n", argv[i], KErrStr(fd));
             g_last_exit_code = 1;
         }
     }
@@ -433,51 +624,176 @@ U0 ShellCmdTouch(I64 argc, char **argv) {
 /*
  * Built-in Command: rm
  */
-U0 ShellCmdRm(I64 argc, char **argv) {
-    if (argc < 2) {
-        Print("rm: missing operand\n");
-        g_last_exit_code = 1;
-        return;
+/* Removes a file, or a directory and everything in it. Goes on after an error and returns the first one. */
+static I64 ShellRemoveTree(const char *path) {
+    CKernelStat st;
+    I64 err = SysLStat((const U8*)path, &st);
+    if (err < 0) return err;
+    if ((st.st_mode & 0170000) != 0040000) return SysUnlink((const U8*)path);
+    I64 first = 0;
+    CVFSInode *dir = VFSGetInode(st.st_ino);
+    for (I64 i = dir->num_children - 1; i >= 0; --i) {
+        char sub[MAX_PATH_LEN];
+        I64 n = snprintf(sub, sizeof(sub), "%s/%s", path, (const char*)VFSGetInode(dir->children[i])->name);
+        err = n >= MAX_PATH_LEN ? -K_ENAMETOOLONG : ShellRemoveTree(sub);
+        if (err < 0 && first == 0) first = err;
     }
+    err = first == 0 ? SysRmdir((const U8*)path) : first;
+    return err;
+}
+
+U0 ShellCmdRm(I64 argc, char **argv) {
+    Bool recursive = FALSE;
+    Bool force = FALSE;
+    Bool options = TRUE;
+    I64 operands = 0;
     for (I64 i = 1; i < argc; ++i) {
-        if (argv[i][0] == '-') continue;
-        if (SysUnlink((const U8*)argv[i]) < 0) {
-            Print("rm: cannot remove '%s'\n", argv[i]);
+        if (options && strcmp(argv[i], "--") == 0) {
+            options = FALSE;
+            continue;
+        }
+        if (options && argv[i][0] == '-' && argv[i][1]) {
+            for (const char *o = argv[i] + 1; *o; ++o) {
+                if (*o == 'r' || *o == 'R') recursive = TRUE;
+                else if (*o == 'f') force = TRUE;
+                else {
+                    Print("rm: invalid option -- '%c'\n", *o);
+                    g_last_exit_code = 1;
+                    return;
+                }
+            }
+            continue;
+        }
+        operands++;
+        const char *base = strrchr(argv[i], '/');
+        base = base ? base + 1 : argv[i];
+        I64 err;
+        if (recursive && (strcmp(base, ".") == 0 || strcmp(base, "..") == 0 || !*base)) err = -K_EINVAL;
+        else err = recursive ? ShellRemoveTree(argv[i]) : SysUnlink((const U8*)argv[i]);
+        if (err < 0 && !(force && err == -K_ENOENT)) {
+            Print("rm: cannot remove '%s': %s\n", argv[i], KErrStr(err));
             g_last_exit_code = 1;
         }
+    }
+    if (operands == 0 && !force) {
+        Print("rm: missing operand\n");
+        g_last_exit_code = 1;
     }
 }
 
 /*
  * Built-in Command: cp
  */
-U0 ShellCmdCp(I64 argc, char **argv) {
-    if (argc < 3) {
-        Print("Usage: cp <source> <dest>\n");
-        g_last_exit_code = 1;
-        return;
+/* Where src goes when the target is dst: dst itself, or dst/name when dst is a directory. */
+static I64 ShellTargetPath(const char *src, const char *dst, char *out) {
+    CKernelStat st;
+    I64 n;
+    if (SysStat((const U8*)dst, &st) == 0 && (st.st_mode & 0170000) == 0040000) {
+        I64 end = StrLen((const U8*)src);
+        while (end > 1 && src[end - 1] == '/') end--;
+        I64 base = end;
+        while (base > 0 && src[base - 1] != '/') base--;
+        n = snprintf(out, MAX_PATH_LEN, "%s/%.*s", dst, (int)(end - base), src + base);
+    } else {
+        n = snprintf(out, MAX_PATH_LEN, "%s", dst);
     }
-    I64 src_fd = SysOpen((const U8*)argv[1], O_RDONLY);
-    if (src_fd < 0) {
-        Print("cp: cannot open '%s'\n", argv[1]);
-        g_last_exit_code = 1;
-        return;
+    return n >= MAX_PATH_LEN ? -K_ENAMETOOLONG : 0;
+}
+
+/* Copies a file, or with `recursive` a directory. Reports what fails; returns whether all of it worked. */
+static Bool ShellCopy(const char *src, const char *dst, Bool recursive) {
+    CKernelStat a, b;
+    I64 err = SysStat((const U8*)src, &a);
+    if (err < 0) {
+        Print("cp: cannot open '%s': %s\n", src, KErrStr(err));
+        return FALSE;
     }
-    I64 dst_fd = SysOpen((const U8*)argv[2], O_CREAT | O_WRONLY | O_TRUNC);
-    if (dst_fd < 0) {
-        Print("cp: cannot create '%s'\n", argv[2]);
-        SysClose(src_fd);
-        g_last_exit_code = 1;
-        return;
+    Bool exists = SysStat((const U8*)dst, &b) == 0;
+    if (exists && a.st_ino == b.st_ino) {
+        Print("cp: '%s' and '%s' are the same file\n", src, dst);
+        return FALSE;
+    }
+    if ((a.st_mode & 0170000) == 0040000) {
+        if (!recursive) {
+            Print("cp: -r not given; leaving out directory '%s'\n", src);
+            return FALSE;
+        }
+        U8 name[VFS_NAME_MAX + 1];
+        I64 up = VFSResolveParent((const U8*)dst, TaskGetCurrent()->cwd, name);
+        for (; up > 0 && up != a.st_ino; up = VFSGetInode(up)->parent_inode) {}
+        err = up == a.st_ino ? -K_EINVAL : exists ? 0 : SysMkdir((const U8*)dst); /* not into itself */
+        if (err < 0) {
+            Print("cp: cannot create directory '%s': %s\n", dst, KErrStr(err));
+            return FALSE;
+        }
+        Bool ok = TRUE;
+        CVFSInode *dir = VFSGetInode(a.st_ino);
+        for (I64 i = 0; i < dir->num_children && !g_interrupted; ++i) {
+            const char *name_i = (const char*)VFSGetInode(dir->children[i])->name;
+            char from[MAX_PATH_LEN], to[MAX_PATH_LEN];
+            if (snprintf(from, sizeof(from), "%s/%s", src, name_i) >= MAX_PATH_LEN ||
+                snprintf(to, sizeof(to), "%s/%s", dst, name_i) >= MAX_PATH_LEN) {
+                Print("cp: '%s/%s': %s\n", dst, name_i, KErrStr(K_ENAMETOOLONG));
+                ok = FALSE;
+            } else if (!ShellCopy(from, to, TRUE)) ok = FALSE;
+        }
+        return ok;
     }
 
-    U8 buf[1024];
+    I64 src_fd = SysOpen((const U8*)src, O_RDONLY);
+    if (src_fd < 0) {
+        Print("cp: cannot open '%s': %s\n", src, KErrStr(src_fd));
+        return FALSE;
+    }
+    I64 dst_fd = SysOpen((const U8*)dst, O_CREAT | O_WRONLY | O_TRUNC);
+    if (dst_fd < 0) {
+        Print("cp: cannot create '%s': %s\n", dst, KErrStr(dst_fd));
+        SysClose(src_fd);
+        return FALSE;
+    }
+    U8 buf[4096];
     I64 n;
     while ((n = SysRead(src_fd, buf, sizeof(buf))) > 0) {
-        SysWrite(dst_fd, buf, n);
+        n = SysWriteAll(dst_fd, buf, n);
+        if (n < 0) break;
     }
     SysClose(src_fd);
     SysClose(dst_fd);
+    if (n < 0) Print("cp: error copying '%s' to '%s': %s\n", src, dst, KErrStr(n));
+    else if (!exists) SysChmod((const U8*)dst, a.st_mode & 0777);
+    return n >= 0;
+}
+
+U0 ShellCmdCp(I64 argc, char **argv) {
+    Bool recursive = FALSE;
+    I64 first = 1;
+    while (first < argc && argv[first][0] == '-' && argv[first][1]) {
+        if (strcmp(argv[first], "-r") != 0 && strcmp(argv[first], "-R") != 0) {
+            Print("cp: invalid option '%s'\n", argv[first]);
+            g_last_exit_code = 1;
+            return;
+        }
+        recursive = TRUE;
+        first++;
+    }
+    if (argc - first < 2) {
+        Print("Usage: cp [-r] <source...> <dest>\n");
+        g_last_exit_code = 1;
+        return;
+    }
+    const char *dst = argv[argc - 1];
+    CKernelStat st;
+    if (argc - first > 2 && (SysStat((const U8*)dst, &st) < 0 || (st.st_mode & 0170000) != 0040000)) {
+        Print("cp: target '%s' is not a directory\n", dst);
+        g_last_exit_code = 1;
+        return;
+    }
+    for (I64 i = first; i < argc - 1; ++i) {
+        char target[MAX_PATH_LEN];
+        I64 err = ShellTargetPath(argv[i], dst, target);
+        if (err < 0) Print("cp: '%s': %s\n", dst, KErrStr(err));
+        if (err < 0 || !ShellCopy(argv[i], target, recursive)) g_last_exit_code = 1;
+    }
 }
 
 /*
@@ -485,38 +801,75 @@ U0 ShellCmdCp(I64 argc, char **argv) {
  */
 U0 ShellCmdMv(I64 argc, char **argv) {
     if (argc < 3) {
-        Print("Usage: mv <source> <dest>\n");
+        Print("Usage: mv <source...> <dest>\n");
         g_last_exit_code = 1;
         return;
     }
-    g_last_exit_code = 0;
-    ShellCmdCp(argc, argv);
-    if (g_last_exit_code != 0) return; /* the copy failed: keep the source */
-    if (SysUnlink((const U8*)argv[1]) < 0) {
-        Print("mv: cannot remove '%s'\n", argv[1]);
+    const char *dst = argv[argc - 1];
+    CKernelStat st;
+    if (argc > 3 && (SysStat((const U8*)dst, &st) < 0 || (st.st_mode & 0170000) != 0040000)) {
+        Print("mv: target '%s' is not a directory\n", dst);
         g_last_exit_code = 1;
+        return;
+    }
+    for (I64 i = 1; i < argc - 1; ++i) {
+        char target[MAX_PATH_LEN];
+        I64 err = ShellTargetPath(argv[i], dst, target);
+        CKernelStat a, b;
+        if (err == 0 && SysLStat((const U8*)argv[i], &a) == 0 && SysLStat((const U8*)target, &b) == 0 &&
+            a.st_ino == b.st_ino) {
+            Print("mv: '%s' and '%s' are the same file\n", argv[i], target);
+            g_last_exit_code = 1;
+            continue;
+        }
+        if (err == 0) err = SysRename((const U8*)argv[i], (const U8*)target);
+        if (err < 0) {
+            Print("mv: cannot move '%s' to '%s': %s\n", argv[i], target, KErrStr(err));
+            g_last_exit_code = 1;
+        }
     }
 }
 
 /*
  * Built-in Command: kill
  */
+
+
 U0 ShellCmdKill(I64 argc, char **argv) {
-    if (argc < 2) {
-        Print("Usage: kill [-sig] <pid>\n");
+    static const struct { const char *name; I64 num; } names[] = {
+        { "HUP", SIGHUP }, { "INT", SIGINT }, { "QUIT", SIGQUIT }, { "KILL", SIGKILL }, { "SEGV", SIGSEGV },
+        { "PIPE", SIGPIPE }, { "ALRM", SIGALRM }, { "TERM", SIGTERM }, { "CHLD", K_SIGCHLD },
+        { "CONT", K_SIGCONT }, { "STOP", K_SIGSTOP }, { "TSTP", K_SIGTSTP },
+    };
+    I64 sig = SIGTERM;
+    I64 first = 1;
+    if (argc > 1 && argv[1][0] == '-') {
+        const char *s = argv[1] + 1;
+        first = 2;
+        if (!ShellParseInt(s, &sig)) {
+            sig = -1;
+            if (strncmp(s, "SIG", 3) == 0) s += 3;
+            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+                if (strcmp(s, names[i].name) == 0) sig = names[i].num;
+            }
+        }
+        if (sig < 0 || sig > K_NSIG) {
+            Print("kill: %s: invalid signal\n", argv[1] + 1);
+            g_last_exit_code = 1;
+            return;
+        }
+    }
+    if (first >= argc) {
+        Print("Usage: kill [-sig] <pid...>\n");
         g_last_exit_code = 1;
         return;
     }
-    I64 sig = SIGTERM;
-    I64 pid_idx = 1;
-    if (argv[1][0] == '-') {
-        sig = atoll(&argv[1][1]);
-        pid_idx = 2;
-    }
-    if (pid_idx < argc) {
-        I64 pid = atoll(argv[pid_idx]);
-        if (SysKill(pid, sig) < 0) {
-            Print("kill: (%lld) - No such process\n", (long long)pid);
+    for (I64 i = first; i < argc; ++i) {
+        I64 pid = 0;
+        if (!ShellNumberArg("kill", argv[i], &pid, 1)) continue;
+        I64 err = SysKill(pid, sig);
+        if (err < 0) {
+            Print("kill: (%lld) - %s\n", (long long)pid, KErrStr(err));
             g_last_exit_code = 1;
         }
     }
@@ -555,7 +908,7 @@ U0 ShellCmdUptime(I64 argc, char **argv) {
     I64 mins = (sec / 60) % 60;
     I64 hours = (sec / 3600);
     I64 secs = sec % 60;
-    ShellPrintOut(" %02lld:%02lld:%02lld up %lld seconds, %lld ticks, load average: 0.08, 0.02, 0.01\n",
+    ShellPrintOut(" %02lld:%02lld:%02lld up %lld seconds, %lld ticks, load average: 0.00, 0.00, 0.00\n",
           (long long)hours, (long long)mins, (long long)secs,
           (long long)sec, (long long)KernelGetTicks());
 }
@@ -565,27 +918,22 @@ U0 ShellCmdUptime(I64 argc, char **argv) {
  */
 U0 ShellCmdWhoami(I64 argc, char **argv) {
     (U0)argc; (U0)argv;
-    CTask *t = TaskGetCurrent();
-    ShellPrintOut("%s\n", (t && t->uid == 0) ? "root" : (t && t->uid == 777 ? "god" : "terry"));
+    ShellPrintOut("%s\n", ShellUserName());
 }
 
 /*
  * Built-in Command: id
  */
 U0 ShellCmdId(I64 argc, char **argv) {
-    CTask *t = TaskGetCurrent();
-    const char *u = "terry";
-    if (argc > 1) {
-        u = argv[1];
-    } else if (t) {
-        if (t->uid == 0) u = "root";
-        else if (t->uid == 777) u = "god";
-    }
+    const char *u = argc > 1 ? argv[1] : ShellUserName();
 
     if (strcmp(u, "root") == 0) {
         ShellPrintOut("uid=0(root) gid=0(root) groups=0(root),10(wheel)\n");
     } else if (strcmp(u, "god") == 0) {
         ShellPrintOut("uid=777(god) gid=777(god) groups=777(god),1000(terry)\n");
+    } else if (strcmp(u, "terry") != 0) {
+        Print("id: '%s': no such user\n", u);
+        g_last_exit_code = 1;
     } else {
         ShellPrintOut("uid=1000(terry) gid=1000(terry) groups=1000(terry),10(wheel),100(users)\n");
     }
@@ -595,16 +943,15 @@ U0 ShellCmdId(I64 argc, char **argv) {
  * Built-in Command: groups
  */
 U0 ShellCmdGroups(I64 argc, char **argv) {
-    CTask *t = TaskGetCurrent();
-    const char *u = "terry";
-    if (argc > 1) {
-        u = argv[1];
-    } else if (t && t->uid == 0) {
-        u = "root";
-    }
+    const char *u = argc > 1 ? argv[1] : ShellUserName();
 
     if (strcmp(u, "root") == 0) {
         ShellPrintOut("root wheel\n");
+    } else if (strcmp(u, "god") == 0) {
+        ShellPrintOut("god divine\n");
+    } else if (strcmp(u, "terry") != 0) {
+        Print("groups: '%s': no such user\n", u);
+        g_last_exit_code = 1;
     } else {
         ShellPrintOut("terry wheel users divine\n");
     }
@@ -671,120 +1018,113 @@ I64 ShellCmdSudo(I64 argc, char **argv) {
  * Built-in Command: passwd
  */
 U0 ShellCmdPasswd(I64 argc, char **argv) {
-    const char *u = (argc > 1) ? argv[1] : "terry";
-    ShellPrintOut("passwd: password updated successfully for %s\n", u);
-    g_last_exit_code = 0;
+    (U0)argc; (U0)argv;
+    Print("passwd: HolyNix has no passwords: su and sudo switch to any user without one\n");
+    g_last_exit_code = 1;
 }
 
 /*
  * Built-in Command: stty
  */
 U0 ShellCmdStty(I64 argc, char **argv) {
-    if (argc > 1) {
-        if (strcmp(argv[1], "size") == 0) {
-            ShellPrintOut("24 80\n");
-            g_last_exit_code = 0;
-            return;
-        } else if (strcmp(argv[1], "raw") == 0) {
-            ShellPrintOut("stty: terminal mode set to raw (-icanon -echo)\n");
-            g_last_exit_code = 0;
-            return;
-        } else if (strcmp(argv[1], "cooked") == 0) {
-            ShellPrintOut("stty: terminal mode set to cooked (+icanon +echo)\n");
-            g_last_exit_code = 0;
-            return;
-        } else if (strcmp(argv[1], "echo") == 0) {
-            ShellPrintOut("stty: echo enabled\n");
-            g_last_exit_code = 0;
-            return;
-        } else if (strcmp(argv[1], "-echo") == 0) {
-            ShellPrintOut("stty: echo disabled\n");
-            g_last_exit_code = 0;
-            return;
-        }
+    struct winsize ws;
+    I64 rows = 24, cols = 80; /* when the output is no terminal */
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0) {
+        rows = ws.ws_row;
+        cols = ws.ws_col;
     }
-
-    ShellPrintOut("speed 38400 baud; rows 24; columns 80; line = 0;\n"
-                  "intr = ^C; quit = ^\\; erase = ^?; kill = ^U; eof = ^D; eol = <undef>;\n"
-                  "-parenb -parodd +cs8 -hupcl +cstopb -cread -clocal -crtscts\n"
-                  "-ignbrk -brkint -ignpar -parmrk -inpck -istrip -inlcr -igncr -icrnl\n"
-                  "-isig -icanon -iexten -echo -echoe -echok -echonl -noflsh\n");
-    g_last_exit_code = 0;
+    if (argc > 1 && strcmp(argv[1], "size") == 0) {
+        ShellPrintOut("%lld %lld\n", (long long)rows, (long long)cols);
+    } else if (argc == 1 || strcmp(argv[1], "-a") == 0) {
+        struct termios tio;
+        I64 speed = 38400;
+        if (tcgetattr(STDIN_FILENO, &tio) == 0) { /* the B constants are not the numbers everywhere */
+            speed_t code = cfgetospeed(&tio);
+            if (code == B9600) speed = 9600;
+            else if (code == B19200) speed = 19200;
+            else if (code == B115200) speed = 115200;
+        }
+        ShellPrintOut("speed %lld baud; rows %lld; columns %lld;\n"
+                      "intr = ^C; erase = ^?; eof = ^D;\n",
+                      (long long)speed, (long long)rows, (long long)cols);
+    } else {
+        Print("stty: '%s' is not supported: the shell sets the terminal mode itself (use stty [-a | size])\n", argv[1]);
+        g_last_exit_code = 1;
+    }
 }
 
 /*
  * Built-in Command: test / [
  */
+static I64 ShellTestError(const char *cmd, const char *what, const char *arg) {
+    Print("%s: %s: %s\n", cmd, arg, what);
+    g_last_exit_code = 2;
+    return 2;
+}
+
 I64 ShellCmdTest(I64 argc, char **argv) {
-    if (argc <= 1) {
-        g_last_exit_code = 1;
-        return 1;
+    const char *cmd = argv[0];
+    I64 n = argc - 1;
+    if (strcmp(cmd, "[") == 0) {
+        if (n < 1 || strcmp(argv[n], "]") != 0) return ShellTestError(cmd, "missing ]", "syntax error");
+        n--;
+    }
+    char **a = argv + 1;
+    Bool negate = FALSE;
+    while (n > 1 && strcmp(a[0], "!") == 0) {
+        negate = !negate;
+        a++;
+        n--;
     }
 
-    I64 end_idx = argc - 1;
-    if (strcmp(argv[0], "[") == 0) {
-        if (strcmp(argv[end_idx], "]") == 0) {
-            end_idx--;
+    Bool yes = FALSE;
+    if (n == 1) {
+        yes = a[0][0] != '\0';
+    } else if (n == 2) {
+        const char *op = a[0];
+        if (op[0] != '-' || !op[1] || op[2] || !strchr("fdezsLrwxn", op[1])) return ShellTestError(cmd, "unknown operator", op);
+        if (op[1] == 'z') yes = a[1][0] == '\0';
+        else if (op[1] == 'n') yes = a[1][0] != '\0';
+        else {
+            CKernelStat st;
+            CTask *t = TaskGetCurrent();
+            I64 err = op[1] == 'L' ? SysLStat((const U8*)a[1], &st) : SysStat((const U8*)a[1], &st);
+            if (err == 0) {
+                I64 type = st.st_mode & 0170000;
+                I64 bits = VFSAccessBits(VFSGetInode(st.st_ino), t->uid, t->gid);
+                switch (op[1]) {
+                    case 'f': yes = type == 0100000; break;
+                    case 'd': yes = type == 0040000; break;
+                    case 'L': yes = type == 0120000; break;
+                    case 's': yes = st.st_size > 0; break;
+                    case 'r': yes = (bits & 4) != 0; break;
+                    case 'w': yes = (bits & 2) != 0; break;
+                    case 'x': yes = (bits & 1) != 0; break;
+                    default:  yes = TRUE; break;
+                }
+            }
         }
-    }
-
-    I64 num_args = end_idx;
-    if (num_args < 1) {
-        g_last_exit_code = 1;
-        return 1;
-    }
-
-    I64 res = 1;
-    CTask *t = TaskGetCurrent();
-    const U8 *cwd = t ? t->cwd : (const U8*)"/";
-
-    if (num_args == 1) {
-        res = (argv[1][0] != '\0') ? 0 : 1;
-    } else if (num_args == 2) {
-        const char *op = argv[1];
-        const char *arg = argv[2];
-        if (strcmp(op, "-f") == 0) {
-            I64 inum = VFSResolvePath((const U8*)arg, cwd);
-            CVFSInode *inode = VFSGetInode(inum);
-            res = (inode && inode->type == VFS_REGULAR) ? 0 : 1;
-        } else if (strcmp(op, "-d") == 0) {
-            I64 inum = VFSResolvePath((const U8*)arg, cwd);
-            CVFSInode *inode = VFSGetInode(inum);
-            res = (inode && inode->type == VFS_DIRECTORY) ? 0 : 1;
-        } else if (strcmp(op, "-e") == 0) {
-            I64 inum = VFSResolvePath((const U8*)arg, cwd);
-            res = (inum >= 0) ? 0 : 1;
-        } else if (strcmp(op, "-z") == 0) {
-            res = (arg[0] == '\0') ? 0 : 1;
-        } else if (strcmp(op, "-n") == 0) {
-            res = (arg[0] != '\0') ? 0 : 1;
+    } else if (n == 3) {
+        const char *op = a[1];
+        if (strcmp(op, "=") == 0 || strcmp(op, "==") == 0) yes = strcmp(a[0], a[2]) == 0;
+        else if (strcmp(op, "!=") == 0) yes = strcmp(a[0], a[2]) != 0;
+        else {
+            static const char *ops[] = { "-eq", "-ne", "-lt", "-le", "-gt", "-ge" };
+            I64 which = -1, l = 0, r = 0;
+            for (I64 i = 0; i < 6; ++i) {
+                if (strcmp(op, ops[i]) == 0) which = i;
+            }
+            if (which < 0) return ShellTestError(cmd, "unknown operator", op);
+            if (!ShellParseInt(a[0], &l)) return ShellTestError(cmd, "not a number", a[0]);
+            if (!ShellParseInt(a[2], &r)) return ShellTestError(cmd, "not a number", a[2]);
+            Bool results[] = { l == r, l != r, l < r, l <= r, l > r, l >= r };
+            yes = results[which];
         }
-    } else if (num_args == 3) {
-        const char *left = argv[1];
-        const char *op = argv[2];
-        const char *right = argv[3];
-
-        if (strcmp(op, "=") == 0 || strcmp(op, "==") == 0) {
-            res = (strcmp(left, right) == 0) ? 0 : 1;
-        } else if (strcmp(op, "!=") == 0) {
-            res = (strcmp(left, right) != 0) ? 0 : 1;
-        } else if (strcmp(op, "-eq") == 0) {
-            res = (atoll(left) == atoll(right)) ? 0 : 1;
-        } else if (strcmp(op, "-ne") == 0) {
-            res = (atoll(left) != atoll(right)) ? 0 : 1;
-        } else if (strcmp(op, "-lt") == 0) {
-            res = (atoll(left) < atoll(right)) ? 0 : 1;
-        } else if (strcmp(op, "-le") == 0) {
-            res = (atoll(left) <= atoll(right)) ? 0 : 1;
-        } else if (strcmp(op, "-gt") == 0) {
-            res = (atoll(left) > atoll(right)) ? 0 : 1;
-        } else if (strcmp(op, "-ge") == 0) {
-            res = (atoll(left) >= atoll(right)) ? 0 : 1;
-        }
+    } else if (n > 3) {
+        return ShellTestError(cmd, "too many arguments (join tests with && and ||)", a[3]);
     }
-
-    g_last_exit_code = res;
-    return res;
+    g_last_exit_code = (yes != negate) ? 0 : 1;
+    return g_last_exit_code;
 }
 
 /*
@@ -854,10 +1194,17 @@ U0 ShellCmdCurl(I64 argc, char **argv) {
     }
 
     char out_buf[4096];
-    I64 n = NetCurl(url, flags, outfile, out_buf, sizeof(out_buf));
-    if (n > 0) {
+    I64 n = NetCurl(url, flags, out_buf, sizeof(out_buf));
+    if (n > 0 && outfile) {
+        I64 fd = SysOpen((const U8*)outfile, O_CREAT | O_WRONLY | O_TRUNC);
+        I64 err = fd < 0 ? fd : SysWriteAll(fd, (const U8*)out_buf, n);
+        if (fd >= 0) SysClose(fd);
+        if (err < 0) {
+            Print("curl: cannot write '%s': %s\n", outfile, KErrStr(err));
+            g_last_exit_code = 1;
+        }
+    } else if (n > 0) {
         ShellPrintOut("%s", out_buf);
-        g_last_exit_code = 0;
     } else {
         Print("curl: failed to retrieve %s\n", url);
         g_last_exit_code = 1;
@@ -894,305 +1241,222 @@ U0 ShellCmdWinTile(I64 argc, char **argv) {
  */
 U0 ShellCmdCut(I64 argc, char **argv) {
     char delim = '\t';
-    I64 field = 1;
+    I64 field = 0;
     const char *file = NULL;
 
     for (I64 i = 1; i < argc; ++i) {
+        const char *val = argv[i][0] && argv[i][1] && argv[i][2] ? argv[i] + 2 : NULL;
         if (strncmp(argv[i], "-d", 2) == 0) {
-            if (strlen(argv[i]) > 2) delim = argv[i][2];
-            else if (i + 1 < argc) delim = argv[++i][0];
+            if (!val && i + 1 < argc) val = argv[++i];
+            if (!val || strlen(val) != 1) {
+                Print("cut: the delimiter must be a single character\n");
+                g_last_exit_code = 1;
+                return;
+            }
+            delim = val[0];
         } else if (strncmp(argv[i], "-f", 2) == 0) {
-            if (strlen(argv[i]) > 2) field = atoll(argv[i] + 2);
-            else if (i + 1 < argc) field = atoll(argv[++i]);
-        } else if (argv[i][0] != '-') {
+            if (!val && i + 1 < argc) val = argv[++i];
+            if (!ShellParseInt(val, &field) || field < 1) {
+                Print("cut: -f needs one field number, from 1\n");
+                g_last_exit_code = 1;
+                return;
+            }
+        } else if (argv[i][0] == '-' && argv[i][1]) {
+            Print("cut: invalid option '%s'\n", argv[i]);
+            g_last_exit_code = 1;
+            return;
+        } else {
             file = argv[i];
         }
     }
-
-    I64 fd = STDIN_FILENO;
-    if (file) {
-        fd = SysOpen((const U8*)file, O_RDONLY);
-        if (fd < 0) {
-            ShellPrintOut("cut: %s: No such file or directory\n", file);
-            g_last_exit_code = 1;
-            return;
-        }
+    if (field == 0) {
+        Print("usage: cut -f N [-d C] [file]\n");
+        g_last_exit_code = 1;
+        return;
     }
 
-    char buf[8192];
-    I64 n = SysRead(fd, (U8*)buf, sizeof(buf) - 1);
-    if (file) SysClose(fd);
-    if (n <= 0) return;
-    buf[n] = '\0';
-
-    char *cur = buf;
-    while (*cur) {
-        char *eol = strchr(cur, '\n');
-        if (eol) *eol = '\0';
-
-        /* If line does not contain delimiter, POSIX cut prints entire line */
-        if (strchr(cur, delim) == NULL) {
-            ShellPrintOut("%s\n", cur);
-        } else {
-            char *line_p = cur;
-            I64 f = 1;
-            char *val = line_p;
-            Bool found_field = FALSE;
-
-            while (*line_p) {
-                if (*line_p == delim) {
-                    if (f == field) {
-                        *line_p = '\0';
-                        found_field = TRUE;
-                        break;
-                    }
-                    f++;
-                    val = line_p + 1;
-                }
-                line_p++;
+    I64 len = 0;
+    char *text = ShellReadInput("cut", file, &len);
+    if (!text) return;
+    for (char *line = text, *end; (end = ShellNextLine(line, text + len)) != NULL && !g_out_failed; line = end + 1) {
+        *end = '\0';
+        char *val = line;
+        char *stop = strchr(val, delim);
+        if (stop) { /* a line without the delimiter is printed whole */
+            for (I64 f = 1; f < field && val; ++f) {
+                val = stop ? stop + 1 : NULL;
+                stop = val ? strchr(val, delim) : NULL;
             }
-            if (!found_field && f == field) {
-                found_field = TRUE;
-            }
-            if (found_field) {
-                ShellPrintOut("%s\n", val);
-            } else {
-                ShellPrintOut("\n");
-            }
+            if (stop) *stop = '\0';
         }
-        if (eol) cur = eol + 1;
-        else break;
+        ShellPrintOut("%s\n", val ? val : "");
     }
-    g_last_exit_code = 0;
+    Free(text);
 }
 
-static U0 ExpandCharRange(const char *in, char *out, size_t out_max) {
-    if (!in || !out || out_max == 0) return;
-    size_t oi = 0;
-    size_t ilen = strlen(in);
-    for (size_t i = 0; i < ilen && oi + 1 < out_max; ++i) {
-        if (i + 2 < ilen && in[i + 1] == '-' && in[i] <= in[i + 2]) {
-            char start = in[i];
-            char end = in[i + 2];
-            for (char c = start; c <= end && oi + 1 < out_max; ++c) {
-                out[oi++] = c;
-            }
-            i += 2;
+/* Expands ranges (a-z) and the escapes \n \t \r \\ into the characters they stand for. Returns their number. */
+static I64 ExpandCharRange(const char *in, U8 *out, I64 cap) {
+    I64 n = 0;
+    while (*in && n < cap) {
+        U8 c = (U8)*in++;
+        if (c == '\\' && *in) {
+            c = (U8)*in++;
+            if (c == 'n') c = '\n';
+            else if (c == 't') c = '\t';
+            else if (c == 'r') c = '\r';
+        }
+        if (in[0] == '-' && in[1] && c <= (U8)in[1]) {
+            for (I64 r = c; r <= (U8)in[1] && n < cap; ++r) out[n++] = (U8)r;
+            in += 2;
         } else {
-            out[oi++] = in[i];
+            out[n++] = c;
         }
     }
-    out[oi] = '\0';
+    return n;
 }
 
 /*
  * Built-in Command: tr
  */
 U0 ShellCmdTr(I64 argc, char **argv) {
-    if (argc < 2) {
-        Print("usage: tr [-d] string1 [string2]\n");
+    Bool delete_mode = argc > 1 && strcmp(argv[1], "-d") == 0;
+    I64 first = delete_mode ? 2 : 1;
+    if (argc - first != (delete_mode ? 1 : 2) || (!delete_mode && !argv[first + 1][0])) {
+        Print("usage: tr string1 string2 | tr -d string1\n");
         g_last_exit_code = 1;
         return;
     }
-    Bool delete_mode = FALSE;
-    const char *s1 = NULL;
-    const char *s2 = NULL;
+    U8 from[1024], to[1024];
+    I64 n_from = ExpandCharRange(argv[first], from, sizeof(from));
+    I64 n_to = delete_mode ? 0 : ExpandCharRange(argv[first + 1], to, sizeof(to));
 
-    for (I64 i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "-d") == 0) {
-            delete_mode = TRUE;
-        } else if (!s1) {
-            s1 = argv[i];
-        } else if (!s2) {
-            s2 = argv[i];
+    /* What each byte becomes, or -1 when it is dropped; a short string2 repeats its last character */
+    I64 map[256];
+    for (I64 i = 0; i < 256; ++i) map[i] = i;
+    for (I64 i = n_from - 1; i >= 0; --i) map[from[i]] = delete_mode ? -1 : to[Min(i, n_to - 1)];
+
+    U8 buf[4096];
+    I64 n;
+    while ((n = SysRead(STDIN_FILENO, buf, sizeof(buf))) > 0) {
+        I64 out = 0;
+        for (I64 i = 0; i < n; ++i) {
+            if (map[buf[i]] >= 0) buf[out++] = (U8)map[buf[i]];
         }
+        if (!ShellOut((const char*)buf, out)) return;
     }
-
-    char buf[4096];
-    I64 n = SysRead(STDIN_FILENO, (U8*)buf, sizeof(buf) - 1);
-    if (n <= 0) return;
-    buf[n] = '\0';
-
-    char exp1[512] = "";
-    char exp2[512] = "";
-    if (s1) ExpandCharRange(s1, exp1, sizeof(exp1));
-    if (s2) ExpandCharRange(s2, exp2, sizeof(exp2));
-
-    char out_buf[4096];
-    I64 out_len = 0;
-
-    for (I64 i = 0; i < n && out_len < (I64)sizeof(out_buf) - 1; ++i) {
-        char c = buf[i];
-        if (delete_mode) {
-            if (exp1[0] && strchr(exp1, c) == NULL) {
-                out_buf[out_len++] = c;
-            }
-        } else if (exp1[0] && exp2[0]) {
-            char *pos = strchr(exp1, c);
-            if (pos) {
-                I64 idx = pos - exp1;
-                size_t len2 = strlen(exp2);
-                if (idx < (I64)len2) {
-                    out_buf[out_len++] = exp2[idx];
-                } else {
-                    out_buf[out_len++] = exp2[len2 - 1];
-                }
-            } else {
-                out_buf[out_len++] = c;
-            }
-        } else {
-            out_buf[out_len++] = c;
-        }
+    if (n < 0) {
+        Print("tr: %s\n", KErrStr(n));
+        g_last_exit_code = 1;
     }
-    if (out_len > 0) {
-        SysWrite(STDOUT_FILENO, (const U8*)out_buf, out_len);
-    }
-    g_last_exit_code = 0;
 }
 
 /*
  * Built-in Command: sed
  */
+/* Copies a part of an s/// command up to the unescaped delimiter; \delim gives the delimiter itself. */
+static const char *ShellSedPart(const char *p, char delim, char *out, I64 cap) {
+    I64 n = 0;
+    while (*p && *p != delim) {
+        if (*p == '\\' && p[1] == delim) p++;
+        else if (*p == '\\' && p[1] && n < cap - 2) out[n++] = *p++;
+        if (n < cap - 1) out[n++] = *p;
+        p++;
+    }
+    out[n] = '\0';
+    return *p ? p + 1 : NULL;
+}
+
 U0 ShellCmdSed(I64 argc, char **argv) {
-    if (argc < 2) {
-        Print("usage: sed 's/find/replace/g' [file]\n");
+    Bool extended = argc > 1 && strcmp(argv[1], "-E") == 0;
+    I64 at = extended ? 2 : 1;
+    if (argc - at < 1 || argc - at > 2) {
+        Print("usage: sed [-E] 's/regex/replacement/[g]' [file]\n");
         g_last_exit_code = 1;
         return;
     }
-    const char *expr = argv[1];
-    char clean_expr[256];
-    strncpy(clean_expr, expr, sizeof(clean_expr) - 1);
-    clean_expr[sizeof(clean_expr) - 1] = '\0';
-    if ((clean_expr[0] == '\'' || clean_expr[0] == '"') && strlen(clean_expr) >= 2) {
-        char q = clean_expr[0];
-        size_t elen = strlen(clean_expr);
-        if (clean_expr[elen - 1] == q) clean_expr[elen - 1] = '\0';
-        memmove(clean_expr, clean_expr + 1, elen);
+    const char *expr = argv[at];
+    I64 cap = StrLen((const U8*)expr) + 1;
+    char *find = (char*)MAlloc(cap);
+    char *repl = (char*)MAlloc(cap);
+    const char *p = NULL;
+    if (expr[0] == 's' && expr[1] && expr[1] != '\\') {
+        p = ShellSedPart(expr + 2, expr[1], find, cap);
+        if (p) p = ShellSedPart(p, expr[1], repl, cap);
     }
-    expr = clean_expr;
-
-    const char *file = (argc > 2) ? argv[2] : NULL;
-
-    char find_str[128] = "";
-    char repl_str[128] = "";
-    Bool global_flag = FALSE;
-
-    if (expr[0] == 's' && expr[1] != '\0') {
-        char delim = expr[1];
-        char *d1 = (char*)expr + 1;
-        char *d2 = strchr(d1 + 1, delim);
-        if (d2) {
-            size_t flen = d2 - (d1 + 1);
-            if (flen > 127) flen = 127;
-            strncpy(find_str, d1 + 1, flen);
-            find_str[flen] = '\0';
-
-            char *d3 = strchr(d2 + 1, delim);
-            if (d3) {
-                size_t rlen = d3 - (d2 + 1);
-                if (rlen > 127) rlen = 127;
-                strncpy(repl_str, d2 + 1, rlen);
-                repl_str[rlen] = '\0';
-                if (strchr(d3 + 1, 'g')) global_flag = TRUE;
-            } else {
-                strncpy(repl_str, d2 + 1, sizeof(repl_str) - 1);
-            }
-        }
-    }
-
-    I64 fd = STDIN_FILENO;
-    if (file) {
-        fd = SysOpen((const U8*)file, O_RDONLY);
-        if (fd < 0) {
-            ShellPrintOut("sed: %s: No such file or directory\n", file);
-            g_last_exit_code = 1;
-            return;
-        }
-    }
-
-    char buf[8192];
-    I64 n = SysRead(fd, (U8*)buf, sizeof(buf) - 1);
-    if (file) SysClose(fd);
-    if (n <= 0) return;
-    buf[n] = '\0';
-
-    if (find_str[0] == '\0') {
-        SysWrite(STDOUT_FILENO, (const U8*)buf, n);
-        g_last_exit_code = 0;
+    Bool global = p && strcmp(p, "g") == 0;
+    regex_t re;
+    if (!p || (*p && !global) || !find[0] || regcomp(&re, find, extended ? REG_EXTENDED : 0) != 0) {
+        Print("sed: '%s': only s/regex/replacement/ and s/regex/replacement/g with a valid regex are supported\n", expr);
+        g_last_exit_code = 1;
+        Free(find);
+        Free(repl);
         return;
     }
-
-    /* Process line by line */
-    size_t flen = strlen(find_str);
-    char *cur = buf;
-    while (*cur) {
-        char *eol = strchr(cur, '\n');
-        if (eol) *eol = '\0';
-
-        char *lp = cur;
-        Bool replaced_on_line = FALSE;
-        while (*lp) {
-            char *found = strstr(lp, find_str);
-            if (found && (!replaced_on_line || global_flag)) {
-                if (found > lp) {
-                    SysWrite(STDOUT_FILENO, (const U8*)lp, found - lp);
+    I64 len = 0;
+    char *text = ShellReadInput("sed", at + 1 < argc ? argv[at + 1] : NULL, &len);
+    for (char *line = text, *end; text && (end = ShellNextLine(line, text + len)) != NULL && !g_out_failed; line = end + 1) {
+        Bool had_newline = end < text + len;
+        *end = '\0';
+        char *lp = line;
+        regmatch_t m[10];
+        Bool after_match = FALSE; /* an empty match right behind another match does not count */
+        while (regexec(&re, lp, 10, m, lp == line ? 0 : REG_NOTBOL) == 0) {
+            Bool empty = m[0].rm_eo == m[0].rm_so;
+            ShellOut(lp, m[0].rm_so);
+            for (const char *r = repl; *r && !(empty && after_match && m[0].rm_so == 0); ++r) {
+                I64 group = -1;
+                if (*r == '&') group = 0;
+                else if (*r == '\\' && r[1]) {
+                    ++r;
+                    if (*r >= '1' && *r <= '9') group = *r - '0';
                 }
-                SysWrite(STDOUT_FILENO, (const U8*)repl_str, strlen(repl_str));
-                lp = found + flen;
-                replaced_on_line = TRUE;
-                if (!global_flag) {
-                    SysWrite(STDOUT_FILENO, (const U8*)lp, strlen(lp));
-                    break;
-                }
-            } else {
-                SysWrite(STDOUT_FILENO, (const U8*)lp, strlen(lp));
-                break;
+                if (group < 0) ShellOut(r, 1);
+                else if (m[group].rm_so >= 0) ShellOut(lp + m[group].rm_so, m[group].rm_eo - m[group].rm_so);
+            }
+            lp += m[0].rm_eo;
+            if (!global) break;
+            after_match = !empty;
+            if (empty) {
+                if (!*lp) break;
+                ShellOut(lp++, 1); /* go on behind the next character */
             }
         }
-        if (eol) {
-            SysWrite(STDOUT_FILENO, (const U8*)"\n", 1);
-            cur = eol + 1;
-        } else {
-            break;
-        }
+        ShellOut(lp, StrLen((const U8*)lp));
+        if (had_newline) ShellOut("\n", 1);
     }
-    g_last_exit_code = 0;
+    regfree(&re);
+    Free(text);
+    Free(find);
+    Free(repl);
 }
 
 /*
  * Built-in Command: paste
  */
 U0 ShellCmdPaste(I64 argc, char **argv) {
-    if (argc < 3) {
+    if (argc != 3) {
         Print("usage: paste file1 file2\n");
         g_last_exit_code = 1;
         return;
     }
-    I64 fd1 = SysOpen((const U8*)argv[1], O_RDONLY);
-    I64 fd2 = SysOpen((const U8*)argv[2], O_RDONLY);
-    if (fd1 < 0 || fd2 < 0) {
-        if (fd1 >= 0) SysClose(fd1);
-        if (fd2 >= 0) SysClose(fd2);
-        Print("paste: file error\n");
-        g_last_exit_code = 1;
-        return;
+    I64 n1 = 0, n2 = 0;
+    char *t1 = ShellReadInput("paste", argv[1], &n1);
+    char *t2 = t1 ? ShellReadInput("paste", argv[2], &n2) : NULL;
+    if (t2) {
+        char *l1 = t1, *l2 = t2;
+        while (!g_out_failed) {
+            char *e1 = ShellNextLine(l1, t1 + n1);
+            char *e2 = ShellNextLine(l2, t2 + n2);
+            if (!e1 && !e2) break;
+            if (e1) *e1 = '\0';
+            if (e2) *e2 = '\0';
+            ShellPrintOut("%s\t%s\n", e1 ? l1 : "", e2 ? l2 : "");
+            if (e1) l1 = e1 + 1;
+            if (e2) l2 = e2 + 1;
+        }
     }
-    char b1[2048], b2[2048];
-    I64 n1 = SysRead(fd1, (U8*)b1, sizeof(b1) - 1);
-    I64 n2 = SysRead(fd2, (U8*)b2, sizeof(b2) - 1);
-    SysClose(fd1); SysClose(fd2);
-    if (n1 > 0) b1[n1] = '\0'; else b1[0] = '\0';
-    if (n2 > 0) b2[n2] = '\0'; else b2[0] = '\0';
-
-    char *s1 = NULL, *s2 = NULL;
-    char *l1 = strtok_r(b1, "\r\n", &s1);
-    char *l2 = strtok_r(b2, "\r\n", &s2);
-    while (l1 || l2) {
-        ShellPrintOut("%s\t%s\n", l1 ? l1 : "", l2 ? l2 : "");
-        l1 = strtok_r(NULL, "\r\n", &s1);
-        l2 = strtok_r(NULL, "\r\n", &s2);
-    }
-    g_last_exit_code = 0;
+    Free(t1);
+    Free(t2);
 }
 
 /*
@@ -1203,33 +1467,30 @@ U0 ShellCmdFold(I64 argc, char **argv) {
     const char *file = NULL;
     for (I64 i = 1; i < argc; ++i) {
         if (strncmp(argv[i], "-w", 2) == 0) {
-            if (strlen(argv[i]) > 2) width = atoll(argv[i] + 2);
-            else if (i + 1 < argc) width = atoll(argv[++i]);
-        } else if (argv[i][0] != '-') file = argv[i];
-    }
-    if (width <= 0) width = 80;
-    I64 fd = file ? SysOpen((const U8*)file, O_RDONLY) : STDIN_FILENO;
-    if (fd < 0) { ShellPrintOut("fold: cannot open file\n"); g_last_exit_code = 1; return; }
-    char buf[4096];
-    I64 n = SysRead(fd, (U8*)buf, sizeof(buf) - 1);
-    if (file) SysClose(fd);
-    if (n <= 0) return;
-    buf[n] = '\0';
-    I64 col = 0;
-    for (I64 i = 0; i < n; ++i) {
-        if (buf[i] == '\n') {
-            SysWrite(STDOUT_FILENO, (const U8*)"\n", 1);
-            col = 0;
-        } else {
-            SysWrite(STDOUT_FILENO, (const U8*)&buf[i], 1);
-            col++;
-            if (col >= width) {
-                SysWrite(STDOUT_FILENO, (const U8*)"\n", 1);
-                col = 0;
+            const char *val = argv[i][2] ? argv[i] + 2 : i + 1 < argc ? argv[++i] : NULL;
+            if (!ShellParseInt(val, &width) || width < 1) {
+                Print("fold: -w needs a width, from 1\n");
+                g_last_exit_code = 1;
+                return;
             }
+        } else file = argv[i];
+    }
+    I64 len = 0;
+    char *text = ShellReadInput("fold", file, &len);
+    if (!text) return;
+    I64 start = 0;
+    for (I64 i = 0; i < len && !g_out_failed; ++i) {
+        if (text[i] == '\n') {
+            ShellOut(text + start, i + 1 - start);
+            start = i + 1;
+        } else if (i - start == width) { /* another character follows a full line */
+            ShellOut(text + start, width);
+            ShellOut("\n", 1);
+            start = i;
         }
     }
-    g_last_exit_code = 0;
+    ShellOut(text + start, len - start);
+    Free(text);
 }
 
 /*
@@ -1237,39 +1498,26 @@ U0 ShellCmdFold(I64 argc, char **argv) {
  */
 U0 ShellCmdBasename(I64 argc, char **argv) {
     if (argc < 2) { Print("usage: basename string [suffix]\n"); g_last_exit_code = 1; return; }
-    const char *p = argv[1];
-    const char *slash = strrchr(p, '/');
-    const char *base = slash ? slash + 1 : p;
-    char out[256];
-    strncpy(out, base, sizeof(out) - 1);
-    out[sizeof(out) - 1] = '\0';
-    if (argc > 2) {
-        const char *suf = argv[2];
-        size_t blen = strlen(out);
-        size_t slen = strlen(suf);
-        if (blen >= slen && strcmp(out + blen - slen, suf) == 0) {
-            out[blen - slen] = '\0';
-        }
-    }
-    ShellPrintOut("%s\n", out);
-    g_last_exit_code = 0;
+    char *p = argv[1];
+    I64 end = strlen(p);
+    while (end > 1 && p[end - 1] == '/') end--;
+    I64 start = end;
+    while (start > 0 && p[start - 1] != '/') start--;
+    if (start == end && end > 0) start = 0; /* "/" itself */
+    I64 slen = argc > 2 ? (I64)strlen(argv[2]) : 0;
+    if (end - start > slen && strncmp(p + end - slen, slen ? argv[2] : "", (size_t)slen) == 0) end -= slen;
+    ShellPrintOut("%.*s\n", (int)(end - start), p + start);
 }
 
 U0 ShellCmdDirname(I64 argc, char **argv) {
     if (argc < 2) { Print("usage: dirname string\n"); g_last_exit_code = 1; return; }
     const char *p = argv[1];
-    const char *slash = strrchr(p, '/');
-    if (!slash) { ShellPrintOut(".\n"); }
-    else if (slash == p) { ShellPrintOut("/\n"); }
-    else {
-        char out[256];
-        size_t dlen = slash - p;
-        if (dlen > 255) dlen = 255;
-        strncpy(out, p, dlen);
-        out[dlen] = '\0';
-        ShellPrintOut("%s\n", out);
-    }
-    g_last_exit_code = 0;
+    I64 end = strlen(p);
+    while (end > 1 && p[end - 1] == '/') end--;
+    while (end > 0 && p[end - 1] != '/') end--;
+    while (end > 1 && p[end - 1] == '/') end--;
+    if (end == 0) ShellPrintOut(".\n");
+    else ShellPrintOut("%.*s\n", (int)end, p);
 }
 
 /*
@@ -1279,6 +1527,14 @@ extern I64 ModuleFormatList(char *out_buf, I64 max_len);
 extern I64 ModuleFormatJson(char *out_buf, I64 max_len);
 extern I64 ModuleAdd(const char *name, I64 size, const char *author);
 extern I64 ModuleRemove(const char *name);
+
+/* Whether the user is root; if not, says so under the command's name and sets the status. */
+static Bool ShellNeedRoot(const char *cmd) {
+    if (TaskGetCurrent()->uid == 0) return TRUE;
+    Print("%s: only root may do this (try sudo)\n", cmd);
+    g_last_exit_code = 1;
+    return FALSE;
+}
 
 U0 ShellCmdLsmod(I64 argc, char **argv) {
     Bool json_mode = FALSE;
@@ -1324,42 +1580,52 @@ U0 ShellCmdVmstat(I64 argc, char **argv) {
     for (I64 i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--json") == 0) json_mode = TRUE;
     }
+    /* The file system is all the memory the kernel accounts for; the times are those of the host process */
+    I64 used_kb = (g_vfs_bytes + 1023) / 1024;
+    I64 free_kb = VFS_MAX_BYTES / 1024 - used_kb;
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    I64 up_ms = Max(GetTimestampMs() - g_kernel_start_time_ms, 1);
+    I64 us = Min((ru.ru_utime.tv_sec * 1000 + ru.ru_utime.tv_usec / 1000) * 100 / up_ms, 100);
+    I64 sy = Min((ru.ru_stime.tv_sec * 1000 + ru.ru_stime.tv_usec / 1000) * 100 / up_ms, 100 - us);
     if (json_mode) {
-        ShellPrintOut("{\"procs_r\":1,\"procs_b\":0,\"mem_swpd_kb\":0,\"mem_free_kb\":49152,"
-                      "\"mem_buff_kb\":4096,\"mem_cache_kb\":12288,\"cpu_us\":2,\"cpu_sy\":3,\"cpu_id\":95}\n");
+        ShellPrintOut("{\"procs_r\":1,\"procs_b\":0,\"mem_swpd_kb\":0,\"mem_free_kb\":%lld,"
+                      "\"mem_buff_kb\":0,\"mem_cache_kb\":%lld,\"cpu_us\":%lld,\"cpu_sy\":%lld,\"cpu_id\":%lld}\n",
+                      (long long)free_kb, (long long)used_kb, (long long)us, (long long)sy, (long long)(100 - us - sy));
         g_last_exit_code = 0;
         return;
     }
     ShellPrintOut("procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----\n"
                   " r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st\n"
-                  " 1  0      0  49152   4096  12288    0    0     0     0   10   20  2  3 95  0  0\n");
+                  " 1  0      0 %6lld      0 %6lld    0    0     0     0    0    0 %2lld %2lld %2lld  0  0\n",
+                  (long long)free_kb, (long long)used_kb, (long long)us, (long long)sy, (long long)(100 - us - sy));
     g_last_exit_code = 0;
 }
 
 U0 ShellCmdUlimit(I64 argc, char **argv) {
-    if (argc > 1 && strcmp(argv[1], "-n") == 0) {
-        ShellPrintOut("32\n");
-    } else if (argc > 1 && strcmp(argv[1], "-s") == 0) {
-        ShellPrintOut("8192\n");
-    } else if (argc > 1 && strcmp(argv[1], "-u") == 0) {
-        ShellPrintOut("64\n");
+    const char *opt = argc > 1 ? argv[1] : "-a";
+    struct rlimit rl; /* the stack is that of the host process */
+    I64 stack_kb = getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY ? (I64)(rl.rlim_cur / 1024) : 8192;
+    if (strcmp(opt, "-n") == 0) ShellPrintOut("%d\n", MAX_FDS);
+    else if (strcmp(opt, "-u") == 0) ShellPrintOut("%d\n", MAX_TASKS);
+    else if (strcmp(opt, "-f") == 0) ShellPrintOut("%lld\n", (long long)(VFS_MAX_BYTES / 512));
+    else if (strcmp(opt, "-s") == 0) ShellPrintOut("%lld\n", (long long)stack_kb);
+    else if (strcmp(opt, "-a") == 0) {
+        ShellPrintOut("file size               (blocks, -f) %lld\n"
+                      "open files                      (-n) %d\n"
+                      "stack size              (kbytes, -s) %lld\n"
+                      "max user processes              (-u) %d\n",
+                      (long long)(VFS_MAX_BYTES / 512), MAX_FDS, (long long)stack_kb, MAX_TASKS);
     } else {
-        ShellPrintOut("core file size          (blocks, -c) 0\n"
-                      "data seg size           (kbytes, -d) unlimited\n"
-                      "file size               (blocks, -f) unlimited\n"
-                      "open files                      (-n) 32\n"
-                      "pipe size            (512 bytes, -p) 8\n"
-                      "stack size              (kbytes, -s) 8192\n"
-                      "max user processes              (-u) 64\n"
-                      "virtual memory          (kbytes, -v) unlimited\n");
+        Print("ulimit: '%s': only -a, -f, -n, -s and -u are supported, and the limits are fixed\n", opt);
+        g_last_exit_code = 1;
     }
-    g_last_exit_code = 0;
 }
 
 extern I64 PSTreeFormat(char *out_buf, I64 max_len);
 U0 ShellCmdPstree(I64 argc, char **argv) {
     (U0)argc; (U0)argv;
-    char buf[512];
+    char buf[8192];
     PSTreeFormat(buf, sizeof(buf));
     ShellPrintOut("%s", buf);
     g_last_exit_code = 0;
@@ -1367,15 +1633,13 @@ U0 ShellCmdPstree(I64 argc, char **argv) {
 
 U0 ShellCmdIpcs(I64 argc, char **argv) {
     (U0)argc; (U0)argv;
+    /* Tasks talk through pipes; there are no System V objects to list */
     ShellPrintOut("\n------ Message Queues --------\n"
                   "key        msqid      owner      perms      used-bytes   messages\n"
                   "\n------ Shared Memory Segments --------\n"
                   "key        shmid      owner      perms      bytes      nattch     status\n"
-                  "0x00007777 0          terry      600        65536      1          dest\n"
                   "\n------ Semaphore Arrays --------\n"
-                  "key        semid      owner      perms      nsems\n"
-                  "0x00007778 0          terry      666        4\n\n");
-    g_last_exit_code = 0;
+                  "key        semid      owner      perms      nsems\n\n");
 }
 
 /*
@@ -1467,11 +1731,11 @@ U0 ShellCmdGodWord(I64 argc, char **argv) {
  * Built-in Commands: which, type, hostname, sync, who, w, nl, xxd, time
  */
 static const char *s_known_builtins[] = {
-    "ls", "cd", "pwd", "mkdir", "touch", "rm", "cp", "mv", "cat", "echo",
+    "ls", "cd", "pwd", "mkdir", "rmdir", "touch", "rm", "cp", "mv", "cat", "echo",
     "ps", "kill", "uname", "uptime", "whoami", "dmesg", "god", "grep",
     "head", "tail", "wc", "stat", "chmod", "chown", "date", "find",
     "sort", "uniq", "tee", "seq", "ln", "readlink", "df", "du", "diff",
-    "hexdump", "cal", "sleep", "exit", "break", "continue", "return", "export", "unset", "env", "printenv",
+    "hexdump", "cal", "sleep", "exit", "break", "continue", "return", "read", "export", "unset", "env", "printenv",
     "source", ".", "alias", "unalias", "history", "jobs", "fg", "bg",
     "sysctl", "tar", "ping", "netstat", "cron", "crontab", "doldoc",
     "holyless", "bible", "godpassage", "goddoodle", "redsea", "peek",
@@ -1517,7 +1781,7 @@ U0 ShellCmdWhich(I64 argc, char **argv) {
             if (inum >= 0) {
                 ShellPrintOut("%s\n", name);
             } else {
-                ShellPrintOut("which: no %s in (/bin:/usr/bin:/sbin)\n", name);
+                Print("which: no %s in (/bin:/usr/bin:/sbin)\n", name);
                 not_found++;
             }
         }
@@ -1554,7 +1818,7 @@ U0 ShellCmdType(I64 argc, char **argv) {
             if (inum >= 0) {
                 ShellPrintOut("%s is %s\n", name, name);
             } else {
-                ShellPrintOut("type: %s: not found\n", name);
+                Print("type: %s: not found\n", name);
                 not_found++;
             }
         }
@@ -1562,16 +1826,27 @@ U0 ShellCmdType(I64 argc, char **argv) {
     g_last_exit_code = (not_found > 0) ? 1 : 0;
 }
 
+/* A host name goes into prompts, /proc and JSON: letters, digits, '-' and '.' only. */
+static Bool ShellSetHostname(const char *cmd, const char *name) {
+    size_t n = strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.");
+    if (n == 0 || name[n] || n >= sizeof(g_sysctl_hostname)) {
+        Print("%s: '%s' is not a valid host name (letters, digits, - and ., at most %zu)\n", cmd, name, sizeof(g_sysctl_hostname) - 1);
+        g_last_exit_code = 1;
+        return FALSE;
+    }
+    strcpy(g_sysctl_hostname, name);
+    return TRUE;
+}
+
 U0 ShellCmdHostname(I64 argc, char **argv) {
     if (argc > 1) {
         CTask *t = TaskGetCurrent();
         if (t && t->uid != 0) {
-            ShellPrintOut("hostname: you must be root to change the host name\n");
+            Print("hostname: you must be root to change the host name\n");
             g_last_exit_code = 1;
             return;
         }
-        strncpy(g_sysctl_hostname, argv[1], sizeof(g_sysctl_hostname) - 1);
-        g_sysctl_hostname[sizeof(g_sysctl_hostname) - 1] = '\0';
+        if (!ShellSetHostname("hostname", argv[1])) return;
         ShellPrintOut("hostname updated to '%s'\n", argv[1]);
     } else {
         ShellPrintOut("%s\n", g_sysctl_hostname);
@@ -1581,55 +1856,48 @@ U0 ShellCmdHostname(I64 argc, char **argv) {
 
 U0 ShellCmdSync(I64 argc, char **argv) {
     (U0)argc; (U0)argv;
-    ShellPrintOut("sync: flushing dirty VFS inode blocks to storage... [OK]\n");
-    g_last_exit_code = 0;
+    if (!g_disk_path) {
+        ShellPrintOut("sync: nothing to write, files last until this session ends (--disk FILE keeps them) [OK]\n");
+        return;
+    }
+    char err[256];
+    if (DiskSave(g_disk_path, err, sizeof(err)) == 0) {
+        ShellPrintOut("sync: file system written to %s [OK]\n", g_disk_path);
+    } else {
+        Print("sync: cannot write %s: %s\n", g_disk_path, err);
+        g_last_exit_code = 1;
+    }
 }
 
 U0 ShellCmdWho(I64 argc, char **argv) {
     (U0)argc; (U0)argv;
-    CTask *t = TaskGetCurrent();
-    const char *u = (t && t->uid == 0) ? "root" : (t && t->uid == 777 ? "god" : "terry");
-    ShellPrintOut("%-8s tty1         2026-10-24 15:00 (:0)\n", u);
-    g_last_exit_code = 0;
+    time_t boot = (time_t)(g_kernel_start_time_ms / 1000);
+    char when[32];
+    strftime(when, sizeof(when), "%Y-%m-%d %H:%M", gmtime(&boot));
+    ShellPrintOut("%-8s tty1         %s\n", ShellUserName(), when);
 }
 
 U0 ShellCmdW(I64 argc, char **argv) {
     (U0)argc; (U0)argv;
-    CTask *t = TaskGetCurrent();
-    const char *u = (t && t->uid == 0) ? "root" : (t && t->uid == 777 ? "god" : "terry");
-    ShellPrintOut(" 15:00:00 up %lld seconds, 1 user, load average: 0.08, 0.02, 0.01\n", (long long)KernelGetUptimeSec());
-    ShellPrintOut("%-8s TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT\n", "USER");
-    ShellPrintOut("%-8s tty1     :0               15:00    0.00s  0.05s  0.01s holysh\n", u);
-    g_last_exit_code = 0;
+    time_t now = time(NULL), boot = (time_t)(g_kernel_start_time_ms / 1000);
+    char now_s[16], boot_s[16];
+    strftime(now_s, sizeof(now_s), "%H:%M:%S", gmtime(&now));
+    strftime(boot_s, sizeof(boot_s), "%H:%M", gmtime(&boot));
+    ShellPrintOut(" %s up %lld seconds, 1 user, load average: 0.00, 0.00, 0.00\n", now_s, (long long)KernelGetUptimeSec());
+    ShellPrintOut("%-8s TTY      LOGIN@   WHAT\n", "USER");
+    ShellPrintOut("%-8s tty1     %s    holysh\n", ShellUserName(), boot_s);
 }
 
 U0 ShellCmdNl(I64 argc, char **argv) {
-    I64 fd = STDIN_FILENO;
-    const char *file = (argc > 1) ? argv[1] : NULL;
-    if (file) {
-        fd = SysOpen((const U8*)file, O_RDONLY);
-        if (fd < 0) {
-            ShellPrintOut("nl: %s: No such file or directory\n", file);
-            g_last_exit_code = 1;
-            return;
-        }
-    }
-    char buf[4096];
-    I64 n = SysRead(fd, (U8*)buf, sizeof(buf) - 1);
-    if (file) SysClose(fd);
-    if (n <= 0) return;
-    buf[n] = '\0';
-
+    I64 len = 0;
+    char *text = ShellReadInput("nl", argc > 1 ? argv[1] : NULL, &len);
+    if (!text) return;
     I64 line_no = 1;
-    char *p = buf;
-    while (*p) {
-        char *eol = strchr(p, '\n');
-        if (eol) *eol = '\0';
-        ShellPrintOut("%6lld\t%s\n", (long long)line_no++, p);
-        if (!eol) break;
-        p = eol + 1;
+    for (char *line = text, *end; (end = ShellNextLine(line, text + len)) != NULL && !g_out_failed; line = end + 1) {
+        *end = '\0';
+        ShellPrintOut("%6lld\t%s\n", (long long)line_no++, line);
     }
-    g_last_exit_code = 0;
+    Free(text);
 }
 
 U0 ShellCmdXxd(I64 argc, char **argv) {
@@ -1637,41 +1905,33 @@ U0 ShellCmdXxd(I64 argc, char **argv) {
     const char *file = NULL;
     for (I64 i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-p") == 0) plain = TRUE;
-        else if (argv[i][0] != '-') file = argv[i];
+        else file = argv[i];
     }
-    I64 fd = file ? SysOpen((const U8*)file, O_RDONLY) : STDIN_FILENO;
-    if (fd < 0) {
-        ShellPrintOut("xxd: %s: No such file or directory\n", file);
-        g_last_exit_code = 1;
-        return;
-    }
-    U8 buf[256];
-    I64 n = SysRead(fd, buf, sizeof(buf));
-    if (file) SysClose(fd);
-    if (n <= 0) return;
-
+    I64 len = 0;
+    U8 *data = (U8*)ShellReadInput(argv[0], file, &len);
+    if (!data) return;
     if (plain) {
-        for (I64 i = 0; i < n; ++i) {
-            ShellPrintOut("%02x", buf[i]);
+        for (I64 i = 0; i < len && !g_out_failed; ++i) {
+            ShellPrintOut("%02x%s", data[i], (i % 30 == 29 || i + 1 == len) ? "\n" : "");
         }
-        ShellPrintOut("\n");
     } else {
-        for (I64 i = 0; i < n; i += 16) {
-            ShellPrintOut("%08llx: ", (long long)i);
+        for (I64 i = 0; i < len && !g_out_failed; i += 16) {
+            char row[96];
+            I64 at = snprintf(row, sizeof(row), "%08llx: ", (long long)i);
             for (I64 j = 0; j < 16; ++j) {
-                if (i + j < n) ShellPrintOut("%02x", buf[i + j]);
-                else ShellPrintOut("  ");
-                if (j % 2 == 1) ShellPrintOut(" ");
+                if (i + j < len) at += BufPrint(row, at, sizeof(row), "%02x", data[i + j]);
+                else at += BufPrint(row, at, sizeof(row), "  ");
+                if (j % 2 == 1) row[at++] = ' ';
             }
-            ShellPrintOut(" ");
-            for (I64 j = 0; j < 16 && (i + j < n); ++j) {
-                U8 c = buf[i + j];
-                ShellPrintOut("%c", (c >= 32 && c <= 126) ? c : '.');
+            row[at++] = ' ';
+            for (I64 j = 0; j < 16 && i + j < len; ++j) {
+                row[at++] = (data[i + j] >= 32 && data[i + j] <= 126) ? (char)data[i + j] : '.';
             }
-            ShellPrintOut("\n");
+            row[at++] = '\n';
+            ShellOut(row, at);
         }
     }
-    g_last_exit_code = 0;
+    Free(data);
 }
 
 U0 ShellCmdTime(I64 argc, char **argv) {
@@ -1680,13 +1940,18 @@ U0 ShellCmdTime(I64 argc, char **argv) {
         g_last_exit_code = 1;
         return;
     }
-    I64 t_start = KernelGetTicks();
+    struct rusage before, after;
+    I64 start = GetTimestampMs();
+    getrusage(RUSAGE_SELF, &before);
     I64 res = ShellExecuteCommand(argc - 1, argv + 1);
-    I64 elapsed_ticks = KernelGetTicks() - t_start;
-    double sec = (double)elapsed_ticks / 1000.0;
-    if (sec < 0.001) sec = 0.002;
-    ShellPrintOut("\nreal\t0m%.3fs\nuser\t0m%.3fs\nsys\t0m%.3fs\n", sec, sec * 0.7, sec * 0.3);
-    g_last_exit_code = res;
+    getrusage(RUSAGE_SELF, &after);
+    double real = (double)(GetTimestampMs() - start) / 1000.0;
+    double user = (double)(after.ru_utime.tv_sec - before.ru_utime.tv_sec) +
+                  (double)(after.ru_utime.tv_usec - before.ru_utime.tv_usec) / 1e6;
+    double sys = (double)(after.ru_stime.tv_sec - before.ru_stime.tv_sec) +
+                 (double)(after.ru_stime.tv_usec - before.ru_stime.tv_usec) / 1e6;
+    Print("\nreal\t0m%.3fs\nuser\t0m%.3fs\nsys\t0m%.3fs\n", real, user, sys);
+    g_last_exit_code = SHELL_IS_JUMP(res) ? 0 : res;
 }
 
 /*
@@ -1694,11 +1959,9 @@ U0 ShellCmdTime(I64 argc, char **argv) {
  */
 U0 ShellCmdDmesg(I64 argc, char **argv) {
     (U0)argc; (U0)argv;
-    U8 dmesg_buf[4096];
+    U8 dmesg_buf[DMESG_BUFFER_SIZE + 1];
     I64 n = DmesgRead(dmesg_buf, sizeof(dmesg_buf));
-    if (n > 0) {
-        Print("%s", dmesg_buf);
-    }
+    if (n > 0) ShellOut((const char*)dmesg_buf, n);
 }
 
 /*
@@ -1706,9 +1969,11 @@ U0 ShellCmdDmesg(I64 argc, char **argv) {
  */
 U0 ShellCmdGod(I64 argc, char **argv) {
     I64 words = 7;
-    if (argc > 1) {
-        words = atoll(argv[1]);
-        if (words <= 0) words = 7;
+    if (argc > 1 && !ShellNumberArg("god", argv[1], &words, 1)) return;
+    if (words < 1 || words > 100000) {
+        Print("god: the number of words must be from 1 to 100000\n");
+        g_last_exit_code = 1;
+        return;
     }
     GodSpeak(words);
 }
@@ -1717,92 +1982,86 @@ U0 ShellCmdGod(I64 argc, char **argv) {
  * Built-in Command: grep
  */
 U0 ShellCmdGrep(I64 argc, char **argv) {
-    if (argc < 2) {
-        Print("Usage: grep [-v] [-i] [-c] [-n] <pattern> [file]\n");
-        g_last_exit_code = 2;
-        return;
-    }
     Bool invert = FALSE;
-    Bool ignore_case = FALSE;
     Bool count_only = FALSE;
     Bool line_numbers = FALSE;
+    Bool quiet = FALSE;
+    Bool fixed = FALSE;
+    int cflags = REG_NOSUB;
     const char *pattern = NULL;
-    const char *file = NULL;
+    I64 first_file = argc;
 
     for (I64 i = 1; i < argc; ++i) {
-        if (argv[i][0] == '-' && argv[i][1] != '\0') {
-            for (I64 j = 1; argv[i][j]; ++j) {
-                if (argv[i][j] == 'v') invert = TRUE;
-                else if (argv[i][j] == 'i') ignore_case = TRUE;
-                else if (argv[i][j] == 'c') count_only = TRUE;
-                else if (argv[i][j] == 'n') line_numbers = TRUE;
+        if (argv[i][0] == '-' && argv[i][1] && !pattern) {
+            for (const char *o = argv[i] + 1; *o; ++o) {
+                if (*o == 'v') invert = TRUE;
+                else if (*o == 'i') cflags |= REG_ICASE;
+                else if (*o == 'c') count_only = TRUE;
+                else if (*o == 'n') line_numbers = TRUE;
+                else if (*o == 'q') quiet = TRUE;
+                else if (*o == 'E') cflags |= REG_EXTENDED;
+                else if (*o == 'F') fixed = TRUE;
+                else if (*o == 'e' && !o[1] && i + 1 < argc) pattern = argv[++i];
+                else {
+                    Print("grep: invalid option -- '%c'\n", *o);
+                    g_last_exit_code = 2;
+                    return;
+                }
+                if (pattern) break;
             }
         } else if (!pattern) {
             pattern = argv[i];
-        } else if (!file) {
-            file = argv[i];
+        } else {
+            first_file = i;
+            break;
         }
     }
-
     if (!pattern) {
-        Print("grep: missing pattern\n");
+        Print("Usage: grep [-v] [-i] [-c] [-n] [-q] [-E | -F] <pattern> [file...]\n");
+        g_last_exit_code = 2;
+        return;
+    }
+    regex_t re;
+    if (!fixed && pattern[0] && regcomp(&re, pattern, cflags) != 0) {
+        Print("grep: invalid regular expression '%s'\n", pattern);
         g_last_exit_code = 2;
         return;
     }
 
-    I64 fd = STDIN_FILENO;
-    if (file) {
-        fd = SysOpen((const U8*)file, O_RDONLY);
-        if (fd < 0) {
-            ShellPrintOut("grep: %s: No such file or directory\n", file);
-            g_last_exit_code = 2;
-            return;
+    I64 total = 0;
+    Bool failed = FALSE;
+    Bool names = argc - first_file > 1;
+    for (I64 f = first_file; f < argc || f == first_file; ++f) {
+        const char *file = f < argc ? argv[f] : NULL;
+        I64 len = 0;
+        char *text = ShellReadInput("grep", file, &len);
+        if (!text) {
+            failed = TRUE;
+            continue;
         }
-    }
-
-    char chunk[8192];
-    I64 bytes_read = SysRead(fd, (U8*)chunk, sizeof(chunk) - 1);
-    if (file) SysClose(fd);
-
-    I64 match_count = 0;
-    if (bytes_read > 0) {
-        chunk[bytes_read] = '\0';
-        char *cur = chunk;
-        I64 line_no = 1;
-
-        while (*cur) {
-            char *eol = strchr(cur, '\n');
-            if (eol) *eol = '\0';
-
-            Bool matched = FALSE;
-            if (ignore_case) {
-                matched = (strcasestr(cur, pattern) != NULL);
-            } else {
-                matched = (strstr(cur, pattern) != NULL);
-            }
-            if (invert) matched = !matched;
-
-            if (matched) {
-                match_count++;
-                if (!count_only) {
-                    if (line_numbers) {
-                        ShellPrintOut("%lld:%s\n", (long long)line_no, cur);
-                    } else {
-                        ShellPrintOut("%s\n", cur);
-                    }
-                }
-            }
-
+        I64 matches = 0, line_no = 0;
+        for (char *line = text, *end; (end = ShellNextLine(line, text + len)) != NULL && !g_out_failed; line = end + 1) {
+            *end = '\0';
             line_no++;
-            if (eol) cur = eol + 1;
-            else break;
+            Bool hit = !pattern[0];
+            if (!hit && fixed) hit = ((cflags & REG_ICASE) ? strcasestr(line, pattern) : strstr(line, pattern)) != NULL;
+            else if (!hit) hit = regexec(&re, line, 0, NULL, 0) == 0;
+            if (hit == invert) continue;
+            matches++;
+            if (count_only || quiet) continue;
+            if (names) ShellPrintOut("%s:", file);
+            if (line_numbers) ShellPrintOut("%lld:", (long long)line_no);
+            ShellPrintOut("%s\n", line);
         }
+        if (count_only && !quiet) {
+            if (names) ShellPrintOut("%s:", file);
+            ShellPrintOut("%lld\n", (long long)matches);
+        }
+        total += matches;
+        Free(text);
     }
-
-    if (count_only) {
-        ShellPrintOut("%lld\n", (long long)match_count);
-    }
-    g_last_exit_code = (match_count > 0) ? 0 : 1;
+    if (!fixed && pattern[0]) regfree(&re);
+    if (!g_out_failed) g_last_exit_code = failed ? 2 : total > 0 ? 0 : 1;
 }
 
 /*
@@ -1814,41 +2073,38 @@ U0 ShellCmdHead(I64 argc, char **argv) {
     const char *filepath = NULL;
 
     for (I64 i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
-            max_lines = atoll(argv[++i]);
-        } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
-            max_bytes = atoll(argv[++i]);
-        } else if (argv[i][0] != '-') {
+        Bool bytes = strncmp(argv[i], "-c", 2) == 0;
+        if (bytes || strncmp(argv[i], "-n", 2) == 0) {
+            const char *val = argv[i][2] ? argv[i] + 2 : i + 1 < argc ? argv[++i] : NULL;
+            if (!ShellNumberArg("head", val, bytes ? &max_bytes : &max_lines, 1)) return;
+            if ((bytes ? max_bytes : max_lines) < 0) {
+                Print("head: a negative count is not supported\n");
+                g_last_exit_code = 1;
+                return;
+            }
+        } else if (argv[i][0] == '-' && isdigit((unsigned char)argv[i][1])) {
+            if (!ShellNumberArg("head", argv[i] + 1, &max_lines, 1)) return;
+        } else {
             filepath = argv[i];
         }
     }
 
-    I64 fd = STDIN_FILENO;
-    if (filepath) {
-        fd = SysOpen((const U8*)filepath, O_RDONLY);
-        if (fd < 0) {
-            Print("head: cannot open '%s': No such file or directory\n", filepath);
-            g_last_exit_code = 1;
-            return;
-        }
-    }
-
-    U8 ch;
+    I64 fd = filepath ? SysOpen((const U8*)filepath, O_RDONLY) : STDIN_FILENO;
+    I64 n = fd;
     I64 lines_seen = 0;
     I64 bytes_seen = 0;
-    while (SysRead(fd, &ch, 1) > 0) {
-        if (max_bytes >= 0) {
-            if (bytes_seen >= max_bytes) break;
-        } else {
-            if (lines_seen >= max_lines) break;
-        }
-        SysWrite(STDOUT_FILENO, &ch, 1);
+    while (fd >= 0 && (max_bytes >= 0 ? bytes_seen < max_bytes : lines_seen < max_lines)) {
+        U8 ch;
+        n = SysRead(fd, &ch, 1);
+        if (n <= 0 || !ShellOut((const char*)&ch, 1)) break;
         bytes_seen++;
         if (ch == '\n') lines_seen++;
     }
-
-    if (filepath && fd != STDIN_FILENO) SysClose(fd);
-    g_last_exit_code = 0;
+    if (filepath && fd >= 0) SysClose(fd);
+    if (n < 0) {
+        Print("head: cannot open '%s': %s\n", filepath ? filepath : "-", KErrStr(n));
+        g_last_exit_code = 1;
+    }
 }
 
 /*
@@ -1859,11 +2115,16 @@ U0 ShellCmdWc(I64 argc, char **argv) {
     const char *filepath = NULL;
 
     for (I64 i = 1; i < argc; ++i) {
-        if (argv[i][0] == '-') {
+        if (argv[i][0] == '-' && argv[i][1]) {
             for (I64 j = 1; argv[i][j]; ++j) {
                 if (argv[i][j] == 'l') opt_l = TRUE;
-                if (argv[i][j] == 'w') opt_w = TRUE;
-                if (argv[i][j] == 'c') opt_c = TRUE;
+                else if (argv[i][j] == 'w') opt_w = TRUE;
+                else if (argv[i][j] == 'c') opt_c = TRUE;
+                else {
+                    Print("wc: invalid option -- '%c'\n", argv[i][j]);
+                    g_last_exit_code = 1;
+                    return;
+                }
             }
         } else {
             filepath = argv[i];
@@ -1874,57 +2135,40 @@ U0 ShellCmdWc(I64 argc, char **argv) {
         opt_l = opt_w = opt_c = TRUE;
     }
 
-    I64 fd = STDIN_FILENO;
-    if (filepath) {
-        fd = SysOpen((const U8*)filepath, O_RDONLY);
-        if (fd < 0) {
-            Print("wc: %s: No such file or directory\n", filepath);
-            g_last_exit_code = 1;
-            return;
-        }
-    }
-
+    I64 fd = filepath ? SysOpen((const U8*)filepath, O_RDONLY) : STDIN_FILENO;
     U8 buf[4096];
     I64 lines = 0, words = 0, bytes = 0;
-    bool in_word = false;
-    I64 n;
+    Bool in_word = FALSE;
+    I64 n = fd;
 
-    while ((n = SysRead(fd, buf, sizeof(buf))) > 0) {
+    while (fd >= 0 && (n = SysRead(fd, buf, sizeof(buf))) > 0) {
         bytes += n;
         for (I64 i = 0; i < n; ++i) {
             if (buf[i] == '\n') lines++;
-            if (isspace((unsigned char)buf[i])) {
-                in_word = false;
+            if (isspace(buf[i])) {
+                in_word = FALSE;
             } else if (!in_word) {
-                in_word = true;
+                in_word = TRUE;
                 words++;
             }
         }
     }
-
-    if (filepath && fd != STDIN_FILENO) SysClose(fd);
-
-    char out_str[128];
-    if (opt_l && !opt_w && !opt_c) {
-        if (filepath) snprintf(out_str, sizeof(out_str), "%lld %s\n", (long long)lines, filepath);
-        else snprintf(out_str, sizeof(out_str), "%lld\n", (long long)lines);
-    } else if (!opt_l && opt_w && !opt_c) {
-        if (filepath) snprintf(out_str, sizeof(out_str), "%lld %s\n", (long long)words, filepath);
-        else snprintf(out_str, sizeof(out_str), "%lld\n", (long long)words);
-    } else if (!opt_l && !opt_w && opt_c) {
-        if (filepath) snprintf(out_str, sizeof(out_str), "%lld %s\n", (long long)bytes, filepath);
-        else snprintf(out_str, sizeof(out_str), "%lld\n", (long long)bytes);
-    } else {
-        if (filepath) {
-            snprintf(out_str, sizeof(out_str), " %5lld %5lld %5lld %s\n",
-                     (long long)lines, (long long)words, (long long)bytes, filepath);
-        } else {
-            snprintf(out_str, sizeof(out_str), " %5lld %5lld %5lld\n",
-                     (long long)lines, (long long)words, (long long)bytes);
-        }
+    if (filepath && fd >= 0) SysClose(fd);
+    if (n < 0) {
+        Print("wc: %s: %s\n", filepath ? filepath : "standard input", KErrStr(n));
+        g_last_exit_code = 1;
+        return;
     }
-    SysWrite(STDOUT_FILENO, (const U8*)out_str, strlen(out_str));
-    g_last_exit_code = 0;
+
+    if (opt_l + opt_w + opt_c == 1) {
+        ShellPrintOut("%lld", (long long)(opt_l ? lines : opt_w ? words : bytes));
+    } else {
+        if (opt_l) ShellPrintOut(" %5lld", (long long)lines);
+        if (opt_w) ShellPrintOut(" %5lld", (long long)words);
+        if (opt_c) ShellPrintOut(" %5lld", (long long)bytes);
+    }
+    if (filepath) ShellPrintOut(" %s", filepath);
+    ShellPrintOut("\n");
 }
 
 /* Helper string duplication with kernel MAlloc */
@@ -1947,62 +2191,25 @@ U0 ShellCmdTail(I64 argc, char **argv) {
     const char *filepath = NULL;
 
     for (I64 i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
-            count = atoll(argv[++i]);
-            if (count < 0) count = 10;
-        } else if (argv[i][0] == '-' && isdigit((unsigned char)argv[i][1])) {
-            count = atoll(&argv[i][1]);
-            if (count < 0) count = 10;
-        } else {
-            filepath = argv[i];
-        }
+        const char *val = NULL;
+        if (strncmp(argv[i], "-n", 2) == 0) val = argv[i][2] ? argv[i] + 2 : i + 1 < argc ? argv[++i] : "";
+        else if (argv[i][0] == '-' && isdigit((unsigned char)argv[i][1])) val = argv[i] + 1;
+        else filepath = argv[i];
+        if (val && !ShellNumberArg("tail", val, &count, 1)) return;
+        if (count < 0) count = count == INT64_MIN ? INT64_MAX : -count; /* tail -n -5 is tail -n 5 */
     }
 
-    I64 fd = STDIN_FILENO;
-    if (filepath) {
-        fd = SysOpen((const U8*)filepath, O_RDONLY);
-        if (fd < 0) {
-            Print("tail: cannot open '%s': No such file or directory\n", filepath);
-            g_last_exit_code = 1;
-            return;
-        }
+    I64 len = 0;
+    char *text = ShellReadInput("tail", filepath, &len);
+    if (!text) return;
+    I64 at = len;
+    if (at > 0 && text[at - 1] == '\n') at--; /* the end of the last line, not the start of an empty one */
+    while (at > 0) {
+        if (text[at - 1] == '\n' && --count <= 0) break;
+        at--;
     }
-
-    char lines[256][256];
-    I64 total_lines = 0;
-    char line_buf[256];
-    I64 line_pos = 0;
-    U8 ch;
-
-    while (SysRead(fd, &ch, 1) > 0) {
-        if (ch == '\n') {
-            line_buf[line_pos] = '\0';
-            I64 slot = total_lines % 256;
-            strncpy(lines[slot], line_buf, 255);
-            lines[slot][255] = '\0';
-            total_lines++;
-            line_pos = 0;
-        } else if (line_pos < 254) {
-            line_buf[line_pos++] = ch;
-        }
-    }
-    if (line_pos > 0) {
-        line_buf[line_pos] = '\0';
-        I64 slot = total_lines % 256;
-        strncpy(lines[slot], line_buf, 255);
-        lines[slot][255] = '\0';
-        total_lines++;
-    }
-
-    if (filepath && fd != STDIN_FILENO) SysClose(fd);
-
-    I64 start = (total_lines > count) ? (total_lines - count) : 0;
-    for (I64 i = start; i < total_lines; ++i) {
-        I64 slot = i % 256;
-        SysWrite(STDOUT_FILENO, (const U8*)lines[slot], strlen(lines[slot]));
-        SysWrite(STDOUT_FILENO, (const U8*)"\n", 1);
-    }
-    g_last_exit_code = 0;
+    if (count > 0 || at > 0) ShellOut(text + at, len - at);
+    Free(text);
 }
 
 /*
@@ -2016,28 +2223,30 @@ U0 ShellCmdStat(I64 argc, char **argv) {
     }
     for (I64 i = 1; i < argc; ++i) {
         CKernelStat st;
-        if (SysStat((const U8*)argv[i], &st) < 0) {
-            Print("stat: cannot stat '%s': No such file or directory\n", argv[i]);
+        I64 err = SysLStat((const U8*)argv[i], &st);
+        if (err < 0) {
+            Print("stat: cannot stat '%s': %s\n", argv[i], KErrStr(err));
             g_last_exit_code = 1;
             continue;
         }
         const char *type_str = "regular file";
-        if (st.st_mode & 0040000) type_str = "directory";
-        else if (st.st_mode & 0120000) type_str = "symbolic link";
-        else if (st.st_mode & 0020000) type_str = "character device";
-        else if (st.st_mode & 0010000) type_str = "fifo / pipe";
+        switch (st.st_mode & 0170000) {
+            case 0040000: type_str = "directory"; break;
+            case 0120000: type_str = "symbolic link"; break;
+            case 0020000: type_str = "character device"; break;
+            case 0010000: type_str = "fifo / pipe"; break;
+        }
 
         ShellPrintOut("  File: %s\n", argv[i]);
         ShellPrintOut("  Size: %-10lld Blocks: %-10lld IO Block: 4096   %s\n",
               (long long)st.st_size, (long long)((st.st_size + 511) / 512), type_str);
         ShellPrintOut("Device: 1          Inode: %-10lld Links: %lld\n",
               (long long)st.st_ino, (long long)st.st_nlink);
-        ShellPrintOut("Access: (0%03o)  Uid: (%4lld)   Gid: (%4lld)\n",
-              (unsigned int)(st.st_mode & 0777), (long long)st.st_uid, (long long)st.st_gid);
+        ShellPrintOut("Access: (%04o)  Uid: (%4lld)   Gid: (%4lld)\n",
+              (unsigned int)(st.st_mode & 07777), (long long)st.st_uid, (long long)st.st_gid);
         ShellPrintOut("Modify: %lld\n", (long long)st.st_mtime);
         ShellPrintOut("Change: %lld\n", (long long)st.st_ctime);
     }
-    g_last_exit_code = 0;
 }
 
 /*
@@ -2049,15 +2258,20 @@ U0 ShellCmdChmod(I64 argc, char **argv) {
         g_last_exit_code = 1;
         return;
     }
-    I64 mode = strtol(argv[1], NULL, 8);
+    char *end = NULL;
+    I64 mode = strtol(argv[1], &end, 8);
+    if (!isdigit((unsigned char)argv[1][0]) || *end || mode > 07777) {
+        Print("chmod: invalid mode '%s' (an octal number up to 7777)\n", argv[1]);
+        g_last_exit_code = 1;
+        return;
+    }
     for (I64 i = 2; i < argc; ++i) {
-        if (SysChmod((const U8*)argv[i], mode) < 0) {
-            Print("chmod: cannot access '%s': No such file or directory\n", argv[i]);
+        I64 err = SysChmod((const U8*)argv[i], mode);
+        if (err < 0) {
+            Print("chmod: cannot change '%s': %s\n", argv[i], KErrStr(err));
             g_last_exit_code = 1;
-            return;
         }
     }
-    g_last_exit_code = 0;
 }
 
 /*
@@ -2069,24 +2283,28 @@ U0 ShellCmdChown(I64 argc, char **argv) {
         g_last_exit_code = 1;
         return;
     }
-    I64 uid = -1, gid = -1;
     char *colon = strchr(argv[1], ':');
-    if (colon) {
-        *colon = '\0';
-        uid = atoll(argv[1]);
-        gid = atoll(colon + 1);
-    } else {
-        uid = atoll(argv[1]);
-    }
-
-    for (I64 i = 2; i < argc; ++i) {
-        if (SysChown((const U8*)argv[i], uid, gid) < 0) {
-            Print("chown: cannot access '%s': No such file or directory\n", argv[i]);
+    if (colon) *colon = '\0';
+    I64 ids[2] = { -1, -1 };
+    const char *parts[2] = { argv[1], colon ? colon + 1 : "" };
+    for (I64 i = 0; i < 2; ++i) {
+        if (!parts[i][0]) continue; /* uid: and :gid leave the other one */
+        if (strcmp(parts[i], "root") == 0) ids[i] = 0;
+        else if (strcmp(parts[i], "terry") == 0) ids[i] = 1000;
+        else if (strcmp(parts[i], "god") == 0) ids[i] = 777;
+        else if (!ShellParseInt(parts[i], &ids[i]) || ids[i] < 0 || ids[i] > 0x7FFFFFFF) {
+            Print("chown: invalid user or group '%s'\n", parts[i]);
             g_last_exit_code = 1;
             return;
         }
     }
-    g_last_exit_code = 0;
+    for (I64 i = 2; i < argc; ++i) {
+        I64 err = SysChown((const U8*)argv[i], ids[0], ids[1]);
+        if (err < 0) {
+            Print("chown: cannot change '%s': %s\n", argv[i], KErrStr(err));
+            g_last_exit_code = 1;
+        }
+    }
 }
 
 /*
@@ -2106,33 +2324,20 @@ U0 ShellCmdDate(I64 argc, char **argv) {
  * Built-in Command: find
  */
 static U0 ShellFindRecursive(CVFSInode *dir, const char *cur_path, const char *pat) {
-    if (!dir || dir->type != VFS_DIRECTORY) return;
-    for (I64 i = 0; i < dir->num_children; ++i) {
-        I64 cinum = dir->children[i];
-        CVFSInode *child = VFSGetInode(cinum);
+    CTask *t = TaskGetCurrent();
+    if ((VFSAccessBits(dir, t->uid, t->gid) & 5) != 5) {
+        Print("find: '%s': %s\n", cur_path, KErrStr(K_EACCES));
+        g_last_exit_code = 1;
+        return;
+    }
+    for (I64 i = 0; i < dir->num_children && !g_out_failed; ++i) {
+        CVFSInode *child = VFSGetInode(dir->children[i]);
         if (!child) continue;
-
-        char subpath[MAX_PATH_LEN];
-        if (strcmp(cur_path, "/") == 0) {
-            snprintf(subpath, sizeof(subpath), "/%s", (const char*)child->name);
-        } else {
-            snprintf(subpath, sizeof(subpath), "%s/%s", cur_path, (const char*)child->name);
-        }
-
-        Bool match = TRUE;
-        if (pat) {
-            if (strstr((const char*)child->name, pat) == NULL) {
-                match = FALSE;
-            }
-        }
-        if (match) {
-            SysWrite(STDOUT_FILENO, (const U8*)subpath, strlen(subpath));
-            SysWrite(STDOUT_FILENO, (const U8*)"\n", 1);
-        }
-
-        if (child->type == VFS_DIRECTORY) {
-            ShellFindRecursive(child, subpath, pat);
-        }
+        char subpath[MAX_PATH_LEN + VFS_NAME_MAX];
+        snprintf(subpath, sizeof(subpath), "%s%s%s", cur_path,
+                 cur_path[strlen(cur_path) - 1] == '/' ? "" : "/", (const char*)child->name);
+        if (!pat || ShellGlobMatch(pat, (const char*)child->name)) ShellPrintOut("%s\n", subpath);
+        if (child->type == VFS_DIRECTORY && strlen(subpath) < MAX_PATH_LEN) ShellFindRecursive(child, subpath, pat);
     }
 }
 
@@ -2145,27 +2350,23 @@ U0 ShellCmdFind(I64 argc, char **argv) {
             pat = argv[++i];
         } else if (argv[i][0] != '-') {
             start_path = argv[i];
+        } else {
+            Print("find: only find [path] [-name pattern] is supported, not '%s'\n", argv[i]);
+            g_last_exit_code = 1;
+            return;
         }
     }
 
-    CTask *t = TaskGetCurrent();
-    I64 inum = VFSResolvePath((const U8*)start_path, t ? t->cwd : (const U8*)"/");
-    if (inum < 0) {
-        Print("find: '%s': No such file or directory\n", start_path);
+    CKernelStat st;
+    I64 err = SysStat((const U8*)start_path, &st);
+    if (err < 0) {
+        Print("find: '%s': %s\n", start_path, KErrStr(err));
         g_last_exit_code = 1;
         return;
     }
-    CVFSInode *node = VFSGetInode(inum);
-    if (!node) return;
-
-    if (!pat || strstr((const char*)node->name, pat) != NULL) {
-        SysWrite(STDOUT_FILENO, (const U8*)start_path, strlen(start_path));
-        SysWrite(STDOUT_FILENO, (const U8*)"\n", 1);
-    }
-    if (node->type == VFS_DIRECTORY) {
-        ShellFindRecursive(node, start_path, pat);
-    }
-    g_last_exit_code = 0;
+    CVFSInode *node = VFSGetInode(st.st_ino);
+    if (!pat || ShellGlobMatch(pat, (const char*)node->name)) ShellPrintOut("%s\n", start_path);
+    if (node->type == VFS_DIRECTORY) ShellFindRecursive(node, start_path, pat);
 }
 
 /*
@@ -2198,53 +2399,36 @@ U0 ShellCmdSort(I64 argc, char **argv) {
     const char *filepath = NULL;
 
     for (I64 i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "-r") == 0) opt_r = TRUE;
-        else if (strcmp(argv[i], "-n") == 0) opt_n = TRUE;
-        else filepath = argv[i];
-    }
-
-    I64 fd = STDIN_FILENO;
-    if (filepath) {
-        fd = SysOpen((const U8*)filepath, O_RDONLY);
-        if (fd < 0) {
-            Print("sort: cannot open '%s'\n", filepath);
-            g_last_exit_code = 1;
-            return;
+        if (argv[i][0] != '-' || !argv[i][1]) {
+            filepath = argv[i];
+            continue;
+        }
+        for (const char *o = argv[i] + 1; *o; ++o) {
+            if (*o == 'r') opt_r = TRUE;
+            else if (*o == 'n') opt_n = TRUE;
+            else {
+                Print("sort: invalid option -- '%c'\n", *o);
+                g_last_exit_code = 2;
+                return;
+            }
         }
     }
 
-    char *lines[256];
-    I64 count = 0;
-    char line_buf[256];
-    I64 lpos = 0;
-    U8 ch;
-    while (SysRead(fd, &ch, 1) > 0 && count < 256) {
-        if (ch == '\n') {
-            line_buf[lpos] = '\0';
-            lines[count++] = HolyCStrDup(line_buf);
-            lpos = 0;
-        } else if (lpos < 254) {
-            line_buf[lpos++] = ch;
-        }
+    I64 len = 0;
+    char *text = ShellReadInput("sort", filepath, &len);
+    if (!text) return;
+    I64 cap = 1, count = 0;
+    for (I64 i = 0; i < len; ++i) cap += text[i] == '\n';
+    char **lines = (char**)MAlloc(cap * (I64)sizeof(char*));
+    for (char *line = text, *end; (end = ShellNextLine(line, text + len)) != NULL; line = end + 1) {
+        *end = '\0';
+        lines[count++] = line;
     }
-    if (lpos > 0 && count < 256) {
-        line_buf[lpos] = '\0';
-        lines[count++] = HolyCStrDup(line_buf);
-    }
-    if (filepath && fd != STDIN_FILENO) SysClose(fd);
-
-    if (opt_n) {
-        qsort(lines, count, sizeof(char*), opt_r ? NumCompareDesc : NumCompareAsc);
-    } else {
-        qsort(lines, count, sizeof(char*), opt_r ? StrCompareDesc : StrCompareAsc);
-    }
-
-    for (I64 i = 0; i < count; ++i) {
-        SysWrite(STDOUT_FILENO, (const U8*)lines[i], strlen(lines[i]));
-        SysWrite(STDOUT_FILENO, (const U8*)"\n", 1);
-        Free(lines[i]);
-    }
-    g_last_exit_code = 0;
+    if (opt_n) qsort(lines, (size_t)count, sizeof(char*), opt_r ? NumCompareDesc : NumCompareAsc);
+    else qsort(lines, (size_t)count, sizeof(char*), opt_r ? StrCompareDesc : StrCompareAsc);
+    for (I64 i = 0; i < count && !g_out_failed; ++i) ShellPrintOut("%s\n", lines[i]);
+    Free(lines);
+    Free(text);
 }
 
 /*
@@ -2252,125 +2436,89 @@ U0 ShellCmdSort(I64 argc, char **argv) {
  */
 U0 ShellCmdUniq(I64 argc, char **argv) {
     Bool opt_c = FALSE;
+    Bool opt_d = FALSE;
     const char *filepath = NULL;
 
     for (I64 i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-c") == 0) opt_c = TRUE;
+        else if (strcmp(argv[i], "-d") == 0) opt_d = TRUE;
         else filepath = argv[i];
     }
 
-    I64 fd = STDIN_FILENO;
-    if (filepath) {
-        fd = SysOpen((const U8*)filepath, O_RDONLY);
-        if (fd < 0) {
-            Print("uniq: cannot open '%s'\n", filepath);
-            g_last_exit_code = 1;
-            return;
-        }
-    }
-
-    char prev_line[256] = "";
-    Bool has_prev = FALSE;
-    I64 repeat_count = 0;
-    char line_buf[256];
-    I64 lpos = 0;
-    U8 ch;
-
-    while (SysRead(fd, &ch, 1) > 0) {
-        if (ch == '\n') {
-            line_buf[lpos] = '\0';
-            if (has_prev) {
-                if (strcmp(prev_line, line_buf) == 0) {
-                    repeat_count++;
-                } else {
-                    if (opt_c) ShellPrintOut("%4lld %s\n", (long long)repeat_count, prev_line);
-                    else ShellPrintOut("%s\n", prev_line);
-                    strcpy(prev_line, line_buf);
-                    repeat_count = 1;
-                }
-            } else {
-                strcpy(prev_line, line_buf);
-                has_prev = TRUE;
-                repeat_count = 1;
-            }
-            lpos = 0;
-        } else if (lpos < 254) {
-            line_buf[lpos++] = ch;
-        }
-    }
-    if (lpos > 0) {
-        line_buf[lpos] = '\0';
-        if (has_prev && strcmp(prev_line, line_buf) == 0) {
-            repeat_count++;
+    I64 len = 0;
+    char *text = ShellReadInput("uniq", filepath, &len);
+    if (!text) return;
+    char *prev = NULL;
+    I64 repeat = 0;
+    for (char *line = text; !g_out_failed; ) {
+        char *end = ShellNextLine(line, text + len);
+        if (end) *end = '\0';
+        if (end && prev && strcmp(prev, line) == 0) {
+            repeat++;
         } else {
-            if (has_prev) {
-                if (opt_c) ShellPrintOut("%4lld %s\n", (long long)repeat_count, prev_line);
-                else ShellPrintOut("%s\n", prev_line);
+            if (prev && (!opt_d || repeat > 1)) {
+                if (opt_c) ShellPrintOut("%4lld %s\n", (long long)repeat, prev);
+                else ShellPrintOut("%s\n", prev);
             }
-            strcpy(prev_line, line_buf);
-            repeat_count = 1;
-            has_prev = TRUE;
+            prev = line;
+            repeat = 1;
         }
+        if (!end) break;
+        line = end + 1;
     }
-    if (has_prev) {
-        if (opt_c) ShellPrintOut("%4lld %s\n", (long long)repeat_count, prev_line);
-        else ShellPrintOut("%s\n", prev_line);
-    }
-    if (filepath && fd != STDIN_FILENO) SysClose(fd);
-    g_last_exit_code = 0;
+    Free(text);
 }
 
 /*
  * Built-in Command: tee
  */
 U0 ShellCmdTee(I64 argc, char **argv) {
-    Bool append = FALSE;
-    I64 file_start = 1;
-    if (argc > 1 && strcmp(argv[1], "-a") == 0) {
-        append = TRUE;
-        file_start = 2;
-    }
-
-    I64 file_fds[MAX_ARGS];
-    I64 num_fds = 0;
+    Bool append = argc > 1 && strcmp(argv[1], "-a") == 0;
     I64 flags = O_CREAT | O_WRONLY | (append ? O_APPEND : O_TRUNC);
-
-    for (I64 i = file_start; i < argc; ++i) {
+    I64 fds[MAX_FDS];
+    I64 num_fds = 0;
+    for (I64 i = append ? 2 : 1; i < argc; ++i) {
         I64 fd = SysOpen((const U8*)argv[i], flags);
         if (fd >= 0) {
-            file_fds[num_fds++] = fd;
+            fds[num_fds++] = fd; /* SysOpen never gives more than MAX_FDS */
+        } else {
+            Print("tee: %s: %s\n", argv[i], KErrStr(fd));
+            g_last_exit_code = 1;
         }
     }
 
-    U8 buf[512];
-    I64 n = 0;
+    U8 buf[4096];
+    I64 n;
     while ((n = SysRead(STDIN_FILENO, buf, sizeof(buf))) > 0) {
-        SysWrite(STDOUT_FILENO, buf, n);
         for (I64 i = 0; i < num_fds; ++i) {
-            SysWrite(file_fds[i], buf, n);
+            I64 err = fds[i] < 0 ? 0 : SysWriteAll(fds[i], buf, n);
+            if (err < 0) {
+                Print("tee: %s\n", KErrStr(err));
+                g_last_exit_code = 1;
+                SysClose(fds[i]);
+                fds[i] = -1;
+            }
         }
+        if (!ShellOut((const char*)buf, n)) break;
     }
-
     for (I64 i = 0; i < num_fds; ++i) {
-        SysClose(file_fds[i]);
+        if (fds[i] >= 0) SysClose(fds[i]);
     }
-    g_last_exit_code = 0;
 }
 
 /*
  * Built-in Command: sleep
  */
 U0 ShellCmdSleep(I64 argc, char **argv) {
-    if (argc < 2) {
-        Print("sleep: missing operand\n");
+    char *end = NULL;
+    double sec = argc > 1 ? strtod(argv[1], &end) : -1;
+    if (!end || end == argv[1] || *end || !(sec >= 0)) {
+        if (argc > 1) Print("sleep: invalid time interval '%s'\n", argv[1]);
+        else Print("sleep: missing operand\n");
         g_last_exit_code = 1;
         return;
     }
-    I64 sec = atoll(argv[1]);
-    if (sec > 0) {
-        SysSleep(sec * 1000);
-    }
-    g_last_exit_code = 0;
+    SysSleep(sec > 1e9 ? 1000000000000LL : (I64)(sec * 1000));
 }
 
 /*
@@ -2378,127 +2526,128 @@ U0 ShellCmdSleep(I64 argc, char **argv) {
  */
 U0 ShellCmdDf(I64 argc, char **argv) {
     (U0)argc; (U0)argv;
-    ShellPrintOut("Filesystem     1K-blocks      Used Available Use% Mounted on\n");
-    ShellPrintOut("holyfs              4096       128      3968   3% /\n");
-    ShellPrintOut("devfs                512         5       507   1% /dev\n");
-    ShellPrintOut("procfs               512         6       506   1% /proc\n");
-    g_last_exit_code = 0;
+    I64 used = (g_vfs_bytes + 1023) / 1024, total = VFS_MAX_BYTES / 1024;
+    ShellPrintOut("Filesystem     1K-blocks      Used Available Use%% Mounted on\n");
+    ShellPrintOut("%-14s %9lld %9lld %9lld %3lld%% /\n", g_disk_path ? "holyfs(disk)" : "holyfs(ram)",
+                  (long long)total, (long long)used, (long long)(total - used), (long long)((used * 100 + total - 1) / total));
+    ShellPrintOut("Inodes: %lld of %d used\n", (long long)g_inodes_used, MAX_INODES);
 }
 
 /*
  * Built-in Command: du
  */
+/* Bytes of the files at and below an inode. */
+static I64 ShellTreeSize(CVFSInode *node) {
+    I64 total = node->size;
+    for (I64 i = 0; i < node->num_children; ++i) total += ShellTreeSize(VFSGetInode(node->children[i]));
+    return total;
+}
+
 U0 ShellCmdDu(I64 argc, char **argv) {
-    const char *target = (argc > 1) ? argv[1] : ".";
-    CTask *t = TaskGetCurrent();
-    I64 inum = VFSResolvePath((const U8*)target, t ? t->cwd : (const U8*)"/");
-    if (inum < 0) {
-        Print("du: cannot access '%s': No such file or directory\n", target);
+    const char *target = ".";
+    for (I64 i = 1; i < argc; ++i) {
+        if (argv[i][0] != '-') target = argv[i];
+    }
+    CKernelStat st;
+    I64 err = SysLStat((const U8*)target, &st);
+    if (err < 0) {
+        Print("du: cannot access '%s': %s\n", target, KErrStr(err));
         g_last_exit_code = 1;
         return;
     }
-    CVFSInode *node = VFSGetInode(inum);
-    if (!node) return;
-    I64 kbytes = (node->size + 1023) / 1024;
-    if (kbytes == 0) kbytes = 4;
-    ShellPrintOut("%lld\t%s\n", (long long)kbytes, target);
-    g_last_exit_code = 0;
+    ShellPrintOut("%lld\t%s\n", (long long)((ShellTreeSize(VFSGetInode(st.st_ino)) + 1023) / 1024), target);
 }
 
 /*
  * Built-in Command: diff
  */
 U0 ShellCmdDiff(I64 argc, char **argv) {
-    if (argc < 3) {
-        Print("diff: missing operands\nUsage: diff <file1> <file2>\n");
+    if (argc != 3) {
+        Print("diff: needs two files\nUsage: diff <file1> <file2>\n");
         g_last_exit_code = 2;
         return;
     }
-    I64 fd1 = SysOpen((const U8*)argv[1], O_RDONLY);
-    I64 fd2 = SysOpen((const U8*)argv[2], O_RDONLY);
-    if (fd1 < 0 || fd2 < 0) {
-        Print("diff: cannot open input files\n");
-        if (fd1 >= 0) SysClose(fd1);
-        if (fd2 >= 0) SysClose(fd2);
-        g_last_exit_code = 2;
-        return;
-    }
-
-    char b1[4096], b2[4096];
-    I64 n1 = SysRead(fd1, (U8*)b1, sizeof(b1) - 1);
-    I64 n2 = SysRead(fd2, (U8*)b2, sizeof(b2) - 1);
-    SysClose(fd1);
-    SysClose(fd2);
-
-    if (n1 < 0) n1 = 0;
-    if (n2 < 0) n2 = 0;
-    b1[n1] = '\0';
-    b2[n2] = '\0';
-
-    if (strcmp(b1, b2) == 0) {
-        g_last_exit_code = 0;
-        return;
-    }
-
-    char *s1 = NULL, *s2 = NULL;
-    char *l1 = strtok_r(b1, "\r\n", &s1);
-    char *l2 = strtok_r(b2, "\r\n", &s2);
-    I64 line_no = 1;
-    Bool has_diff = FALSE;
-
-    while (l1 || l2) {
-        if (!l1 && l2) {
-            ShellPrintOut("%llda%lld\n> %s\n", (long long)line_no - 1, (long long)line_no, l2);
-            has_diff = TRUE;
-        } else if (l1 && !l2) {
-            ShellPrintOut("%lldd%lld\n< %s\n", (long long)line_no, (long long)line_no - 1, l1);
-            has_diff = TRUE;
-        } else if (strcmp(l1, l2) != 0) {
-            ShellPrintOut("%lldc%lld\n< %s\n---\n> %s\n", (long long)line_no, (long long)line_no, l1, l2);
-            has_diff = TRUE;
+    I64 len[2] = { 0, 0 };
+    char *text[2] = { NULL, NULL };
+    char **lines[2] = { NULL, NULL };
+    I64 count[2] = { 0, 0 };
+    for (I64 f = 0; f < 2; ++f) {
+        text[f] = ShellReadInput("diff", argv[f + 1], &len[f]);
+        if (!text[f]) {
+            Free(text[0]);
+            Free(lines[0]);
+            g_last_exit_code = 2;
+            return;
         }
-        line_no++;
-        l1 = strtok_r(NULL, "\r\n", &s1);
-        l2 = strtok_r(NULL, "\r\n", &s2);
+        I64 cap = 1;
+        for (I64 i = 0; i < len[f]; ++i) cap += text[f][i] == '\n';
+        lines[f] = (char**)MAlloc(cap * (I64)sizeof(char*));
+        for (char *line = text[f], *end; (end = ShellNextLine(line, text[f] + len[f])) != NULL; line = end + 1) {
+            *end = '\0';
+            lines[f][count[f]++] = line;
+        }
     }
-    g_last_exit_code = has_diff ? 1 : 0;
+    /*
+     * After a difference the files are matched up again at the nearest pair of equal lines, so one added line is
+     * one change and not a change of every line after it.
+     */
+    Bool differ = FALSE;
+    I64 a = 0, b = 0;
+    while ((a < count[0] || b < count[1]) && !g_out_failed && !g_interrupted) {
+        if (a < count[0] && b < count[1] && strcmp(lines[0][a], lines[1][b]) == 0) {
+            a++;
+            b++;
+            continue;
+        }
+        I64 na = count[0], nb = count[1];
+        I64 rest = (count[0] - a) + (count[1] - b);
+        for (I64 d = 1; d < Min(rest, 2000) && na == count[0] && nb == count[1]; ++d) {
+            for (I64 i = Max(0, d - (count[1] - b) + 1); i <= d && a + i < count[0]; ++i) {
+                if (strcmp(lines[0][a + i], lines[1][b + d - i]) == 0) {
+                    na = a + i;
+                    nb = b + d - i;
+                    break;
+                }
+            }
+        }
+        differ = TRUE;
+        char left[48], right[48];
+        I64 ca = na - a, cb = nb - b;
+        snprintf(left, sizeof(left), ca > 1 ? "%lld,%lld" : "%lld", (long long)(ca ? a + 1 : a), (long long)na);
+        snprintf(right, sizeof(right), cb > 1 ? "%lld,%lld" : "%lld", (long long)(cb ? b + 1 : b), (long long)nb);
+        ShellPrintOut("%s%c%s\n", left, ca == 0 ? 'a' : cb == 0 ? 'd' : 'c', right);
+        for (; a < na; ++a) ShellPrintOut("< %s\n", lines[0][a]);
+        if (ca && cb) ShellPrintOut("---\n");
+        for (; b < nb; ++b) ShellPrintOut("> %s\n", lines[1][b]);
+    }
+    for (I64 f = 0; f < 2; ++f) {
+        Free(text[f]);
+        Free(lines[f]);
+    }
+    if (!g_out_failed) g_last_exit_code = differ ? 1 : 0;
 }
 
 /*
  * Built-in Command: hexdump / xxd
  */
 U0 ShellCmdHexdump(I64 argc, char **argv) {
-    const char *filepath = (argc > 1) ? argv[1] : NULL;
-    I64 fd = STDIN_FILENO;
-    if (filepath) {
-        fd = SysOpen((const U8*)filepath, O_RDONLY);
-        if (fd < 0) {
-            Print("hexdump: cannot open '%s'\n", filepath);
-            g_last_exit_code = 1;
-            return;
-        }
-    }
-    U8 buf[16];
-    I64 offset = 0;
-    I64 n = 0;
-    while ((n = SysRead(fd, buf, 16)) > 0) {
-        ShellPrintOut("%08llx: ", (long long)offset);
+    I64 len = 0;
+    U8 *data = (U8*)ShellReadInput("hexdump", argc > 1 ? argv[1] : NULL, &len);
+    if (!data) return;
+    for (I64 at = 0; at < len && !g_out_failed; at += 16) {
+        ShellPrintOut("%08llx: ", (long long)at);
         for (I64 i = 0; i < 16; ++i) {
-            if (i < n) ShellPrintOut("%02x ", buf[i]);
+            if (at + i < len) ShellPrintOut("%02x ", data[at + i]);
             else ShellPrintOut("   ");
             if (i == 7) ShellPrintOut(" ");
         }
         ShellPrintOut(" |");
-        for (I64 i = 0; i < n; ++i) {
-            char c = (buf[i] >= 32 && buf[i] < 127) ? buf[i] : '.';
-            ShellPrintOut("%c", c);
+        for (I64 i = 0; i < 16 && at + i < len; ++i) {
+            ShellPrintOut("%c", (data[at + i] >= 32 && data[at + i] < 127) ? data[at + i] : '.');
         }
         ShellPrintOut("|\n");
-        offset += n;
-        if (offset >= 256) break;
     }
-    if (filepath && fd != STDIN_FILENO) SysClose(fd);
-    g_last_exit_code = 0;
+    Free(data);
 }
 
 /*
@@ -2507,79 +2656,62 @@ U0 ShellCmdHexdump(I64 argc, char **argv) {
 U0 ShellCmdCal(I64 argc, char **argv) {
     (U0)argc; (U0)argv;
     time_t now = time(NULL);
-    struct tm *t = gmtime(&now);
+    struct tm t = *gmtime(&now);
     char title[32];
-    strftime(title, sizeof(title), "%B %Y", t);
+    strftime(title, sizeof(title), "%B %Y", &t);
+    static const I64 month_days[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    I64 year = t.tm_year + 1900;
+    I64 days = month_days[t.tm_mon] + ((t.tm_mon == 1 && (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0))) ? 1 : 0);
+    I64 first = ((t.tm_wday - (t.tm_mday - 1)) % 7 + 7) % 7; /* the weekday of the 1st */
     ShellPrintOut("     %s\n", title);
     ShellPrintOut("Su Mo Tu We Th Fr Sa\n");
-    I64 day = 1;
-    for (I64 row = 0; row < 5; ++row) {
-        for (I64 col = 0; col < 7; ++col) {
-            if (day <= 31) {
-                ShellPrintOut("%2lld ", (long long)day++);
-            }
-        }
-        ShellPrintOut("\n");
+    for (I64 i = 0; i < first; ++i) ShellPrintOut("   ");
+    for (I64 day = 1; day <= days; ++day) {
+        ShellPrintOut("%2lld%s", (long long)day, ((first + day) % 7 == 0 || day == days) ? "\n" : " ");
     }
-    g_last_exit_code = 0;
 }
 
 /*
  * Built-in Command: seq
  */
 U0 ShellCmdSeq(I64 argc, char **argv) {
-    if (argc < 2) {
-        Print("seq: missing operand\n");
+    if (argc < 2 || argc > 4) {
+        Print("usage: seq [first [step]] last\n");
         g_last_exit_code = 1;
         return;
     }
     I64 first = 1, step = 1, last = 1;
-    if (argc == 2) {
-        last = atoll(argv[1]);
-    } else if (argc == 3) {
-        first = atoll(argv[1]);
-        last = atoll(argv[2]);
-    } else if (argc >= 4) {
-        first = atoll(argv[1]);
-        step = atoll(argv[2]);
-        last = atoll(argv[3]);
+    if (!ShellNumberArg("seq", argv[argc - 1], &last, 1)) return;
+    if (argc > 2 && !ShellNumberArg("seq", argv[1], &first, 1)) return;
+    if (argc > 3 && !ShellNumberArg("seq", argv[2], &step, 1)) return;
+    if (step == 0) {
+        Print("seq: the step must not be 0\n");
+        g_last_exit_code = 1;
+        return;
     }
-    if (step == 0) step = 1;
-    for (I64 i = first; (step > 0 ? i <= last : i >= last); i += step) {
+    I64 i = first;
+    while (step > 0 ? i <= last : i >= last) {
         ShellPrintOut("%lld\n", (long long)i);
+        if (g_out_failed || __builtin_add_overflow(i, step, &i)) break;
     }
-    g_last_exit_code = 0;
 }
 
 /*
  * Built-in Command: ln
  */
 U0 ShellCmdLn(I64 argc, char **argv) {
-    Bool is_symlink = FALSE;
-    I64 start = 1;
-    if (argc > 1 && strcmp(argv[1], "-s") == 0) {
-        is_symlink = TRUE;
-        start = 2;
-    }
-    if (argc - start < 2) {
-        Print("ln: missing file operand\nUsage: ln [-s] <target> <linkname>\n");
+    if (argc != 4 || strcmp(argv[1], "-s") != 0) {
+        Print("Usage: ln -s <target> <linkname> (hard links are not supported)\n");
         g_last_exit_code = 1;
         return;
     }
-    const char *target = argv[start];
-    const char *linkname = argv[start + 1];
-
-    if (is_symlink) {
-        if (SysSymlink((const U8*)target, (const U8*)linkname) < 0) {
-            Print("ln: failed to create symbolic link '%s': File exists or invalid\n", linkname);
-            g_last_exit_code = 1;
-            return;
-        }
-    } else {
-        char *cp_argv[3] = { (char*)"cp", (char*)target, (char*)linkname };
-        ShellCmdCp(3, cp_argv);
+    char path[MAX_PATH_LEN];
+    I64 err = ShellTargetPath(argv[2], argv[3], path);
+    if (err == 0) err = SysSymlink((const U8*)argv[2], (const U8*)path);
+    if (err < 0) {
+        Print("ln: failed to create symbolic link '%s': %s\n", argv[3], KErrStr(err));
+        g_last_exit_code = 1;
     }
-    g_last_exit_code = 0;
 }
 
 /*
@@ -2594,6 +2726,7 @@ U0 ShellCmdReadlink(I64 argc, char **argv) {
     U8 buf[MAX_PATH_LEN];
     I64 len = SysReadlink((const U8*)argv[1], buf, sizeof(buf));
     if (len < 0) {
+        Print("readlink: %s: %s\n", argv[1], KErrStr(len));
         g_last_exit_code = 1;
         return;
     }
@@ -2620,7 +2753,7 @@ U0 ShellCmdExport(I64 argc, char **argv) {
             char *v = eq + 1; /* already expanded by the shell */
             ShellSetEnv(k, v);
         } else {
-            ShellSetEnv(argv[i], "");
+            if (!ShellGetEnv(argv[i])) ShellSetEnv(argv[i], ""); /* every variable is exported already */
         }
     }
     g_last_exit_code = 0;
@@ -2651,6 +2784,34 @@ I64 ShellRunLogicalLine(char *line);
 I64 ShellExecutePipeline(char *cmdline);
 
 /*
+ * Built-in Command: read (a line of standard input into variables; the last one takes the rest)
+ */
+U0 ShellCmdRead(I64 argc, char **argv) {
+    I64 first = argc > 1 && strcmp(argv[1], "-r") == 0 ? 2 : 1;
+    CShellText line = { NULL, 0, 0 };
+    ShellAppend(&line, "");
+    U8 c = 0;
+    I64 n;
+    while ((n = SysRead(STDIN_FILENO, &c, 1)) == 1 && c != '\n') ShellAppendN(&line, (const char*)&c, 1);
+    char *p = line.text;
+    for (I64 i = first; i < argc || i == first; ++i) {
+        while (isspace((unsigned char)*p)) p++;
+        char *end = p;
+        if (i + 1 < argc) while (*end && !isspace((unsigned char)*end)) end++;
+        else {
+            end += strlen(end);
+            while (end > p && isspace((unsigned char)end[-1])) end--;
+        }
+        char *rest = *end ? end + 1 : end;
+        *end = '\0';
+        ShellSetEnv(i < argc ? argv[i] : "REPLY", p);
+        p = rest;
+    }
+    Free(line.text);
+    if (n != 1) g_last_exit_code = 1; /* the end of the input */
+}
+
+/*
  * Built-in Command: source / .
  */
 U0 ShellCmdSource(I64 argc, char **argv) {
@@ -2659,21 +2820,19 @@ U0 ShellCmdSource(I64 argc, char **argv) {
         g_last_exit_code = 1;
         return;
     }
-    I64 fd = SysOpen((const U8*)argv[1], O_RDONLY);
-    if (fd < 0) {
-        Print("source: %s: file not found\n", argv[1]);
+    I64 len = 0;
+    char *text = ShellReadInput("source", argv[1], &len);
+    if (!text) return;
+    static I64 depth = 0;
+    if (depth >= MAX_FUNC_DEPTH) {
+        Print("source: %s: nested more than %d deep\n", argv[1], MAX_FUNC_DEPTH);
         g_last_exit_code = 1;
-        return;
-    }
-    char buf[8192];
-    I64 n = SysRead(fd, (U8*)buf, sizeof(buf) - 1);
-    SysClose(fd);
-    if (n > 0) {
-        buf[n] = '\0';
-        g_last_exit_code = ShellRunScriptText(buf, argv[1]);
     } else {
-        g_last_exit_code = 0;
+        depth++;
+        g_last_exit_code = ShellRunScriptText(text, argv[1]);
+        depth--;
     }
+    Free(text);
 }
 
 /*
@@ -2685,8 +2844,7 @@ U0 ShellCmdRun(I64 argc, char **argv) {
         g_last_exit_code = 1;
         return;
     }
-    HolyCRunScript((const U8*)argv[1]);
-    g_last_exit_code = 0;
+    g_last_exit_code = HolyCRunScript((const U8*)argv[1]);
 }
 
 /*
@@ -2753,26 +2911,29 @@ U0 ShellCmdTop(I64 argc, char **argv) {
     }
     for (I64 i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
-            max_iter = atoll(argv[++i]);
+            if (!ShellNumberArg("top", argv[++i], &max_iter, 1)) return;
         } else if (argv[i][0] != '-') {
-            max_iter = atoll(argv[i]);
+            if (!ShellNumberArg("top", argv[i], &max_iter, 1)) return;
         }
     }
     if (max_iter <= 0) max_iter = 1;
 
     Print("\033[?25l"); /* Hide cursor */
     for (I64 iter = 0; iter < max_iter; ++iter) {
-        TermClearScreen();
+        I64 tasks = 0;
+        for (I64 i = 0; i < MAX_TASKS; ++i) tasks += g_tasks[i].state != TASK_UNUSED;
+        if (ShellStdoutIsTty()) TermClearScreen();
         ShellPrintOut("\033[93m================= HolyC Unix Process Monitor (top) =================\033[0m\n");
-        ShellPrintOut("Uptime: %llds | Tasks: %lld active | Kernel: 64-bit HolyC | Mode: Ring0 Flat\n\n",
-              (long long)KernelGetUptimeSec(), (long long)MAX_TASKS);
-        U8 buf[2048];
+        ShellPrintOut("Uptime: %llds | Tasks: %lld | Mode: Ring0 Flat (simulated)\n\n",
+              (long long)KernelGetUptimeSec(), (long long)tasks);
+        U8 buf[8192];
         TaskFormatProcTasks(buf, sizeof(buf));
         ShellPrintOut("%s\n", buf);
         if (iter + 1 < max_iter) {
             ShellPrintOut("\033[90m(Auto-refreshing... Press Ctrl+C or wait to exit)\033[0m\n");
-            SleepMs(500);
+            SysSleep(500);
         }
+        if (g_interrupted) break;
     }
     Print("\033[?25h"); /* Restore cursor */
     g_last_exit_code = 0;
@@ -2792,40 +2953,22 @@ U0 ShellCmdAlias(I64 argc, char **argv) {
         return;
     }
     for (I64 i = 1; i < argc; ++i) {
-        char *eq = strchr(argv[i], '=');
+        char *eq = strchr(argv[i], '='); /* the shell has removed the quotes */
         if (eq) {
             *eq = '\0';
-            const char *name = argv[i];
-            char *val = eq + 1;
-            char full_val[256];
-            strncpy(full_val, val, sizeof(full_val) - 1);
-            if (*val == '\'' || *val == '"') {
-                char quote_char = *val;
-                if (full_val[strlen(full_val) - 1] != quote_char || strlen(full_val) == 1) {
-                    while (i + 1 < argc) {
-                        i++;
-                        strncat(full_val, " ", sizeof(full_val) - strlen(full_val) - 1);
-                        strncat(full_val, argv[i], sizeof(full_val) - strlen(full_val) - 1);
-                        if (full_val[strlen(full_val) - 1] == quote_char) break;
-                    }
-                }
-                I64 fv_len = strlen(full_val);
-                if (fv_len >= 2 && full_val[0] == quote_char && full_val[fv_len - 1] == quote_char) {
-                    full_val[fv_len - 1] = '\0';
-                    ShellSetAlias(name, full_val + 1);
-                } else {
-                    ShellSetAlias(name, full_val);
-                }
-            } else {
-                ShellSetAlias(name, full_val);
+            if (!ShellSetAlias(argv[i], eq + 1)) {
+                Print("alias: %s: not set: no name, too long, or more than %d aliases\n", argv[i], MAX_ALIASES);
+                g_last_exit_code = 1;
             }
         } else {
             const char *val = ShellGetAlias(argv[i]);
             if (val) ShellPrintOut("alias %s='%s'\n", argv[i], val);
-            else ShellPrintOut("alias: %s: not found\n", argv[i]);
+            else {
+                Print("alias: %s: not found\n", argv[i]);
+                g_last_exit_code = 1;
+            }
         }
     }
-    g_last_exit_code = 0;
 }
 
 U0 ShellCmdUnalias(I64 argc, char **argv) {
@@ -2835,9 +2978,11 @@ U0 ShellCmdUnalias(I64 argc, char **argv) {
         return;
     }
     for (I64 i = 1; i < argc; ++i) {
-        ShellRemoveAlias(argv[i]);
+        if (!ShellRemoveAlias(argv[i])) {
+            Print("unalias: %s: not found\n", argv[i]);
+            g_last_exit_code = 1;
+        }
     }
-    g_last_exit_code = 0;
 }
 
 /*
@@ -2860,50 +3005,34 @@ U0 ShellCmdHistory(I64 argc, char **argv) {
  */
 U0 ShellCmdJobs(I64 argc, char **argv) {
     (U0)argc; (U0)argv;
-    char buf[2048];
+    char buf[4096];
     JobFormatList(buf, sizeof(buf));
     if (buf[0]) ShellPrintOut("%s", buf);
     else ShellPrintOut("No active background jobs.\n");
-    g_last_exit_code = 0;
+    JobForgetDone();
 }
 
 U0 ShellCmdFg(I64 argc, char **argv) {
-    I64 jid = 1;
-    if (argc > 1) {
-        const char *arg = argv[1];
-        if (*arg == '%') arg++;
-        jid = atoi(arg);
-    }
-    CJob *j = JobGet(jid);
-    if (!j) {
-        ShellPrintOut("fg: no such job: %lld\n", (long long)jid);
-        g_last_exit_code = 1;
-        return;
-    }
+    CJob *j = ShellFindJob("fg", argc, argv);
+    if (!j) return;
     ShellPrintOut("%s\n", j->comm);
     I64 status = 0;
-    TaskWaitPid(j->pid, &status);
-    j->status = JOB_DONE;
-    JobRemove(jid);
-    g_last_exit_code = (status & 0xFF);
+    I64 err = TaskWaitPid(j->pid, &status);
+    JobRemove(j->job_id);
+    g_last_exit_code = err < 0 ? 1 : (status & 0xFF);
 }
 
 U0 ShellCmdBg(I64 argc, char **argv) {
-    I64 jid = 1;
-    if (argc > 1) {
-        const char *arg = argv[1];
-        if (*arg == '%') arg++;
-        jid = atoi(arg);
-    }
-    CJob *j = JobGet(jid);
-    if (!j) {
-        ShellPrintOut("bg: no such job: %lld\n", (long long)jid);
+    CJob *j = ShellFindJob("bg", argc, argv);
+    if (!j) return;
+    if (j->status == JOB_DONE) {
+        Print("bg: job %lld has already finished\n", (long long)j->job_id);
         g_last_exit_code = 1;
         return;
     }
+    TaskKill(j->pid, K_SIGCONT);
     j->status = JOB_RUNNING;
     ShellPrintOut("[%lld]+ %s &\n", (long long)j->job_id, j->comm);
-    g_last_exit_code = 0;
 }
 
 /*
@@ -2920,29 +3049,33 @@ U0 ShellCmdSysctl(I64 argc, char **argv) {
         g_last_exit_code = 0;
         return;
     }
-    if (argc > 2 && strcmp(argv[1], "-w") == 0) {
+    if (argc == 3 && strcmp(argv[1], "-w") == 0 && strchr(argv[2], '=')) {
         char *eq = strchr(argv[2], '=');
-        if (eq) {
-            *eq = '\0';
-            const char *key = argv[2];
-            const char *val = eq + 1;
-            if (strcmp(key, "kernel.hostname") == 0) {
-                strncpy(g_sysctl_hostname, val, sizeof(g_sysctl_hostname) - 1);
-                ShellPrintOut("kernel.hostname = %s\n", g_sysctl_hostname);
-            } else if (strcmp(key, "kernel.osname") == 0) {
-                strncpy(g_sysctl_osname, val, sizeof(g_sysctl_osname) - 1);
-                ShellPrintOut("kernel.osname = %s\n", g_sysctl_osname);
-            } else if (strcmp(key, "kernel.version") == 0) {
-                strncpy(g_sysctl_version, val, sizeof(g_sysctl_version) - 1);
-                ShellPrintOut("kernel.version = %s\n", g_sysctl_version);
-            } else {
-                ShellPrintOut("sysctl: unknown key '%s'\n", key);
-            }
-            g_last_exit_code = 0;
+        *eq = '\0';
+        const char *key = argv[2], *val = eq + 1;
+        char *dst = NULL;
+        size_t cap = 0;
+        if (strcmp(key, "kernel.osname") == 0) { dst = g_sysctl_osname; cap = sizeof(g_sysctl_osname); }
+        else if (strcmp(key, "kernel.version") == 0) { dst = g_sysctl_version; cap = sizeof(g_sysctl_version); }
+        else if (strcmp(key, "kernel.hostname") != 0) {
+            Print("sysctl: unknown or read-only key '%s'\n", key);
+            g_last_exit_code = 1;
             return;
         }
+        if (!ShellNeedRoot("sysctl")) return;
+        if (!dst) {
+            if (!ShellSetHostname("sysctl", val)) return;
+        } else if (strlen(val) >= cap) {
+            Print("sysctl: %s: longer than %zu characters\n", key, cap - 1);
+            g_last_exit_code = 1;
+            return;
+        } else {
+            strcpy(dst, val);
+        }
+        ShellPrintOut("%s = %s\n", key, val);
+        return;
     }
-    ShellPrintOut("Usage: sysctl [-a | -w key=value]\n");
+    Print("Usage: sysctl [-a | -w key=value]\n");
     g_last_exit_code = 1;
 }
 
@@ -2950,56 +3083,40 @@ U0 ShellCmdSysctl(I64 argc, char **argv) {
  * Built-in Command: tar
  */
 U0 ShellCmdTar(I64 argc, char **argv) {
-    if (argc < 3) {
-        ShellPrintOut("Usage: tar [-cf <tarfile> <src>] | [-tf <tarfile>] | [-xf <tarfile>]\n");
-        g_last_exit_code = 1;
-        return;
-    }
-    const char *mode = argv[1];
-    if (strcmp(mode, "-cf") == 0) {
-        if (argc < 4) {
-            ShellPrintOut("Usage: tar -cf <tarfile> <src>\n");
+    const char *mode = argc > 1 ? argv[1] : "";
+    if (*mode == '-') mode++;
+    if (strcmp(mode, "cf") == 0 && argc >= 4) {
+        I64 err = TarCreate(argv[2], (const char**)(argv + 3), argc - 3);
+        if (err == 0) {
+            ShellPrintOut("Created tar archive '%s' from '%s'%s\n", argv[2], argv[3], argc > 4 ? " and others" : "");
+        } else {
+            Print("tar: failed to create archive '%s': %s\n", argv[2], KErrStr(err));
+            g_last_exit_code = 1;
+        }
+    } else if (strcmp(mode, "tf") == 0 && argc == 3) {
+        char buf[MAX_PATH_LEN + 256];
+        if (TarListFd(argv[2], STDOUT_FILENO, buf, sizeof(buf)) < 0) {
+            Print("%star: cannot read archive '%s'\n", buf, argv[2]);
+            g_last_exit_code = 1;
+        }
+    } else if (strcmp(mode, "xf") == 0 && (argc == 3 || argc == 4)) {
+        const char *dest = (argc > 3) ? argv[3] : "/tmp";
+        I64 tar_rc = TarExtract(argv[2], dest);
+        if (tar_rc < 0) {
+            Print("tar: failed to extract '%s': not a whole tar archive\n", argv[2]);
             g_last_exit_code = 1;
             return;
         }
-        if (TarCreate(argv[2], argv[3]) == 0) {
-            ShellPrintOut("Created tar archive '%s' from '%s'\n", argv[2], argv[3]);
-            g_last_exit_code = 0;
-        } else {
-            ShellPrintOut("tar: failed to create archive '%s'\n", argv[2]);
-            g_last_exit_code = 1;
-        }
-        return;
-    }
-    if (strcmp(mode, "-tf") == 0) {
-        char buf[4096];
-        if (TarList(argv[2], buf, sizeof(buf)) >= 0) {
-            ShellPrintOut("%s", buf);
-            g_last_exit_code = 0;
-        } else {
-            ShellPrintOut("tar: cannot read archive '%s'\n", argv[2]);
-            g_last_exit_code = 1;
-        }
-        return;
-    }
-    if (strcmp(mode, "-xf") == 0) {
-        const char *dest = (argc > 3) ? argv[3] : "/tmp";
-        I64 tar_rc = TarExtract(argv[2], dest);
-        if (tar_rc == 0) {
-            ShellPrintOut("Extracted tar archive '%s' to '%s'\n", argv[2], dest);
-            g_last_exit_code = 0;
-        } else if (tar_rc > 0) {
-            ShellPrintOut("tar: skipped %lld member(s) with '..' in the name\n", (long long)tar_rc);
-            ShellPrintOut("Extracted tar archive '%s' to '%s'\n", argv[2], dest);
+        if (tar_rc > 0) {
+            Print("tar: skipped %lld member(s): '..' or a link in the name, a type that is not supported, or no permission or space\n",
+                  (long long)tar_rc);
             g_last_exit_code = 2;
-        } else {
-            ShellPrintOut("tar: failed to extract '%s'\n", argv[2]);
-            g_last_exit_code = 1;
         }
-        return;
+        ShellPrintOut("Extracted tar archive '%s' to '%s'\n", argv[2], dest);
+    } else {
+        Print("Usage: tar -cf <tarfile> <path...> | tar -tf <tarfile> | tar -xf <tarfile> [directory]\n");
+        g_last_exit_code = 1;
     }
-    ShellPrintOut("tar: unsupported option '%s'\n", mode);
-    g_last_exit_code = 1;
 }
 
 /*
@@ -3014,7 +3131,12 @@ U0 ShellCmdPing(I64 argc, char **argv) {
     I64 count = 4;
     const char *target = argv[1];
     if (strcmp(argv[1], "-c") == 0 && argc > 3) {
-        count = atoi(argv[2]);
+        if (!ShellNumberArg("ping", argv[2], &count, 1)) return;
+        if (count < 1 || count > 20) {
+            Print("ping: the count must be from 1 to 20\n");
+            g_last_exit_code = 1;
+            return;
+        }
         target = argv[3];
     }
     char buf[4096];
@@ -3043,13 +3165,14 @@ U0 ShellCmdCrontab(I64 argc, char **argv) {
         return;
     }
     if (argc > 2 && strcmp(argv[1], "-a") == 0) {
-        I64 sec = atoi(argv[2]);
+        I64 sec = 0;
+        if (!ShellNumberArg("crontab", argv[2], &sec, 1)) return;
         const char *cmd = (argc > 3) ? argv[3] : "uptime";
         if (CronAdd(sec, cmd) >= 0) {
             ShellPrintOut("Added scheduled job every %llds: %s\n", (long long)sec, cmd);
             g_last_exit_code = 0;
         } else {
-            ShellPrintOut("crontab: failed to schedule job\n");
+            Print("crontab: not added: the interval must be positive, the command shorter than 128 characters, at most %d jobs\n", MAX_CRON_JOBS);
             g_last_exit_code = 1;
         }
         return;
@@ -3061,7 +3184,7 @@ U0 ShellCmdCrontab(I64 argc, char **argv) {
 U0 ShellCmdCron(I64 argc, char **argv) {
     (U0)argc; (U0)argv;
     ShellPrintOut("\033[93mHolyNix Cron Scheduled Task Subsystem\033[0m\n");
-    ShellPrintOut("Daemon Status : \033[92mACTIVE (In-Kernel Scheduler)\033[0m\n");
+    ShellPrintOut("Daemon Status : ACTIVE (In-Kernel Scheduler), due jobs run before each prompt\n");
     ShellPrintOut("System Uptime : %lld seconds\n", (long long)KernelGetUptimeSec());
     ShellPrintOut("Scheduled Jobs:\n");
     char buf[2048];
@@ -3089,30 +3212,18 @@ U0 ShellCmdDolDoc(I64 argc, char **argv) {
         g_last_exit_code = 1;
         return;
     }
-    I64 fd = SysOpen((const U8*)file, O_RDONLY);
-    if (fd < 0) {
-        ShellPrintOut("doldoc: cannot open '%s'\n", file);
-        g_last_exit_code = 1;
-        return;
-    }
-    char raw[4096];
-    I64 n = SysRead(fd, (U8*)raw, sizeof(raw) - 1);
-    SysClose(fd);
-    if (n <= 0) return;
-    raw[n] = '\0';
-
-    char rendered[8192];
-    if (json_mode) {
-        DolDocAnalyzeJson(raw, rendered, sizeof(rendered));
-        ShellPrintOut("%s", rendered);
-    } else if (strip_mode) {
-        DolDocStrip(raw, rendered, sizeof(rendered));
-        ShellPrintOut("%s\n", rendered);
-    } else {
-        DolDocRender(raw, rendered, sizeof(rendered));
-        ShellPrintOut("%s\n", rendered);
-    }
-    g_last_exit_code = 0;
+    I64 len = 0;
+    char *raw = ShellReadInput(argv[0], file, &len);
+    if (!raw) return;
+    I64 cap = len * 8 + 4096; /* a tag is never shorter than an eighth of the escape codes it becomes */
+    char *rendered = (char*)MAlloc(cap);
+    rendered[0] = '\0';
+    if (json_mode) DolDocAnalyzeJson(raw, rendered, cap);
+    else if (strip_mode) DolDocStrip(raw, rendered, cap);
+    else DolDocRender(raw, rendered, cap);
+    ShellPrintOut(json_mode ? "%s" : "%s\n", rendered);
+    Free(rendered);
+    Free(raw);
 }
 
 U0 ShellCmdHolyLess(I64 argc, char **argv) {
@@ -3242,16 +3353,16 @@ U0 ShellCmdRedSea(I64 argc, char **argv) {
             g_last_exit_code = 1;
             return;
         }
-        char buf[4096];
-        I64 n = RedSeaCat(img_path, pos_args[1], buf, sizeof(buf));
+        I64 size = RedSeaFileSize(img_path, pos_args[1]);
+        char *buf = size < 0 ? NULL : (char*)MAlloc(size + 1);
+        I64 n = size < 0 ? size : RedSeaCat(img_path, pos_args[1], buf, size + 1);
         if (n >= 0) {
-            ShellPrintOut("%s", buf);
-            if (n > 0 && buf[n - 1] != '\n') ShellPrintOut("\n");
-            g_last_exit_code = 0;
+            ShellOut(buf, n);
         } else {
-            ShellPrintOut("redsea cat: cannot read '%s' from '%s'\n", pos_args[1], img_path);
+            Print("redsea cat: cannot read '%s' from '%s': %s\n", pos_args[1], img_path, KErrStr(n));
             g_last_exit_code = 1;
         }
+        Free(buf);
         return;
     }
     if (strcmp(subcmd, "put") == 0) {
@@ -3266,23 +3377,17 @@ U0 ShellCmdRedSea(I64 argc, char **argv) {
             const char *slash = strrchr(vfs_src, '/');
             rs_name = slash ? (slash + 1) : vfs_src;
         }
-        I64 src_fd = SysOpen((const U8*)vfs_src, O_RDONLY);
-        if (src_fd < 0) {
-            ShellPrintOut("redsea put: cannot open VFS source '%s'\n", vfs_src);
-            g_last_exit_code = 1;
-            return;
-        }
-        U8 fbuf[8192];
-        I64 fn = SysRead(src_fd, fbuf, sizeof(fbuf));
-        SysClose(src_fd);
-        if (fn < 0) fn = 0;
+        I64 fn = 0;
+        U8 *fbuf = (U8*)ShellReadInput("redsea put", vfs_src, &fn);
+        if (!fbuf) return;
         I64 clus = RedSeaPut(img_path, rs_name, fbuf, fn);
+        Free(fbuf);
         if (clus >= 3) {
             ShellPrintOut("redsea put: wrote '%s' (%lld bytes) to cluster %lld in '%s'\n",
                           rs_name, (long long)fn, (long long)clus, img_path);
             g_last_exit_code = 0;
         } else {
-            ShellPrintOut("redsea put: failed to write '%s' to '%s'\n", rs_name, img_path);
+            Print("redsea put: failed to write '%s' to '%s': %s\n", rs_name, img_path, KErrStr(clus));
             g_last_exit_code = 1;
         }
         return;
@@ -3299,8 +3404,8 @@ U0 ShellCmdRedSea(I64 argc, char **argv) {
                           pos_args[1], img_path, pos_args[2]);
             g_last_exit_code = 0;
         } else {
-            ShellPrintOut("redsea extract: failed to extract '%s' from '%s'\n",
-                          pos_args[1], img_path);
+            Print("redsea extract: failed to extract '%s' from '%s': %s\n",
+                  pos_args[1], img_path, KErrStr(res));
             g_last_exit_code = 1;
         }
         return;
@@ -3312,61 +3417,87 @@ U0 ShellCmdRedSea(I64 argc, char **argv) {
         g_last_exit_code = (res == 0) ? 0 : 1;
         return;
     }
-    ShellPrintOut("redsea: unknown command '%s'\n", subcmd);
+    Print("redsea: unknown command '%s'\n", subcmd);
     g_last_exit_code = 1;
 }
 
 /*
  * Built-in Command: memdump, peek, poke, disasm
  */
+/*
+ * The memory these commands show is a simulated 1 MiB of RAM, not the memory of the kernel or the host: its bytes
+ * start out as a fixed pattern and keep what poke writes until the session ends.
+ */
+#define SIM_RAM_SIZE 0x100000
+static U8 *g_sim_ram = NULL;
+
+static Bool ShellSimAddr(const char *cmd, const char *text, U64 *addr) {
+    char *end = NULL;
+    errno = 0;
+    if (text) *addr = strtoull(text, &end, 16);
+    if (text && (!isxdigit((unsigned char)text[0]) || *end || errno == ERANGE)) {
+        Print("%s: '%s' is not a hexadecimal address\n", cmd, text);
+        g_last_exit_code = 1;
+        return FALSE;
+    }
+    if (*addr >= SIM_RAM_SIZE) {
+        Print("%s: 0x%llX is outside the simulated memory (0 to 0x%X)\n", cmd, (unsigned long long)*addr, SIM_RAM_SIZE - 1);
+        g_last_exit_code = 1;
+        return FALSE;
+    }
+    if (!g_sim_ram) {
+        g_sim_ram = (U8*)MAlloc(SIM_RAM_SIZE);
+        for (U64 a = 0; a < SIM_RAM_SIZE; ++a) g_sim_ram[a] = (U8)((a * 37) ^ (a >> 8) ^ 0x5A);
+    }
+    return TRUE;
+}
+
 U0 ShellCmdMemDump(I64 argc, char **argv) {
     U64 addr = 0x1000;
     I64 len = 64;
-    if (argc > 1) {
-        addr = strtoull(argv[1], NULL, 16);
-    }
+    if (!ShellSimAddr(argv[0], argc > 1 ? argv[1] : NULL, &addr)) return;
     if (argc > 2) {
-        len = atoi(argv[2]);
-        if (len <= 0) len = 64;
-        if (len > 256) len = 256;
+        if (!ShellNumberArg(argv[0], argv[2], &len, 1)) return;
+        len = Clamp(len, 1, 65536);
     }
+    len = Min(len, SIM_RAM_SIZE - (I64)addr);
 
     ShellPrintOut("\033[93mADDRESS            00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F  ASCII\033[0m\n");
     ShellPrintOut("----------------------------------------------------------------------\n");
-
-    for (I64 offset = 0; offset < len; offset += 16) {
-        U64 row_addr = addr + offset;
-        ShellPrintOut("\033[96m0x%016llX\033[0m ", (unsigned long long)row_addr);
-
-        char ascii_str[17];
+    for (I64 offset = 0; offset < len && !g_out_failed; offset += 16) {
+        ShellPrintOut("\033[96m0x%016llX\033[0m ", (unsigned long long)(addr + (U64)offset));
+        char ascii_str[17] = "                ";
         for (I64 b = 0; b < 16; ++b) {
             if (offset + b < len) {
-                U8 val = (U8)(((row_addr + b) * 37) ^ ((row_addr + b) >> 8) ^ 0x5A);
+                U8 val = g_sim_ram[addr + (U64)(offset + b)];
                 ShellPrintOut("%02X ", val);
                 ascii_str[b] = (val >= 32 && val <= 126) ? (char)val : '.';
             } else {
                 ShellPrintOut("   ");
-                ascii_str[b] = ' ';
             }
             if (b == 7) ShellPrintOut(" ");
         }
-        ascii_str[16] = '\0';
         ShellPrintOut(" |%s|\n", ascii_str);
     }
-    g_last_exit_code = 0;
 }
 
 U0 ShellCmdPoke(I64 argc, char **argv) {
-    if (argc < 3) {
-        ShellPrintOut("Usage: poke <hex_addr> <hex_byte>\n");
+    if (argc != 3) {
+        Print("Usage: poke <hex_addr> <hex_byte>\n");
         g_last_exit_code = 1;
         return;
     }
-    U64 addr = strtoull(argv[1], NULL, 16);
-    U64 val = strtoull(argv[2], NULL, 16);
-    ShellPrintOut("Poked [0x%016llX] = 0x%02X (Ring-0 write acknowledged)\n",
-                  (unsigned long long)addr, (unsigned int)(val & 0xFF));
-    g_last_exit_code = 0;
+    U64 addr = 0;
+    if (!ShellSimAddr("poke", argv[1], &addr)) return;
+    char *end = NULL;
+    U64 val = strtoull(argv[2], &end, 16);
+    if (!isxdigit((unsigned char)argv[2][0]) || *end || val > 0xFF) {
+        Print("poke: '%s' is not a hexadecimal byte\n", argv[2]);
+        g_last_exit_code = 1;
+        return;
+    }
+    g_sim_ram[addr] = (U8)val;
+    ShellPrintOut("Poked [0x%016llX] = 0x%02X (simulated memory)\n", (unsigned long long)addr, (unsigned int)val);
 }
 
 static const char *s_x86_reg64[8] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi" };
@@ -3475,7 +3606,7 @@ static I64 DisasmDecodeInstruction(const U8 *code, I64 avail, U64 cur_addr, char
     bytes_str[0] = '\0';
     size_t boff = 0;
     for (I64 i = 0; i < len && boff + 4 < bmax; ++i) {
-        boff += snprintf(bytes_str + boff, bmax - boff, "%s%02X", (i > 0) ? " " : "", (unsigned int)code[i]);
+        boff += BufPrint(bytes_str, boff, bmax, "%s%02X", (i > 0) ? " " : "", (unsigned int)code[i]);
     }
     return len;
 }
@@ -3604,17 +3735,29 @@ U0 ShellCmdHpm(I64 argc, char **argv) {
             return;
         }
         const char *pkg = argv[2];
-        ShellPrintOut("Fetching '%s' from God's official repository...\n", pkg);
-        ShellPrintOut("Compiling '%s.HC' with in-kernel HolyC compiler...\n", pkg);
+        static const char *packages[] = { "bible", "doldoc-demos", "castle", "flight", "matrix", "hymns", NULL };
+        Bool known = FALSE;
+        for (I64 i = 0; packages[i]; ++i) known = known || strcmp(pkg, packages[i]) == 0;
+        if (!known) {
+            Print("hpm: there is no package '%s' (see hpm list)\n", pkg);
+            g_last_exit_code = 1;
+            return;
+        }
+        /* There is no network and no repository: a package is a small demo script made here */
         char pkg_path[MAX_PATH_LEN];
         snprintf(pkg_path, sizeof(pkg_path), "/home/terry/%s.HC", pkg);
         char script_body[512];
-        snprintf(script_body, sizeof(script_body),
-                 "// %s - Installed via HPM\n\"Running %s (God's Glory)...\\n\";\nGod;\n",
-                 pkg, pkg);
-        VFSCreateFile((const U8*)pkg_path, "/", (const U8*)script_body, strlen(script_body));
+        I64 len = snprintf(script_body, sizeof(script_body),
+                           "// %s - Installed via HPM\n\"Running %s (God's Glory)...\\n\";\nGod;\n", pkg, pkg);
+        I64 fd = SysOpen((const U8*)pkg_path, O_CREAT | O_WRONLY | O_TRUNC);
+        I64 err = fd < 0 ? fd : SysWriteAll(fd, (const U8*)script_body, len);
+        if (fd >= 0) SysClose(fd);
+        if (err < 0) {
+            Print("hpm: cannot write %s: %s\n", pkg_path, KErrStr(err));
+            g_last_exit_code = 1;
+            return;
+        }
         ShellPrintOut("\033[92mSuccessfully installed %s to %s!\033[0m\n", pkg, pkg_path);
-        g_last_exit_code = 0;
         return;
     }
 
@@ -3634,6 +3777,8 @@ U0 ShellCmdHpm(I64 argc, char **argv) {
         }
         return;
     }
+    Print("hpm: unknown command '%s'\nUsage: hpm [list | install <pkg> | search <query>]\n", argv[1]);
+    g_last_exit_code = 1;
 }
 
 /*
@@ -3641,93 +3786,94 @@ U0 ShellCmdHpm(I64 argc, char **argv) {
  */
 U0 ShellCmdHelp(I64 argc, char **argv) {
     (U0)argc; (U0)argv;
-    Print("\033[93m======================= HolyC Unix Shell (holysh) =======================\033[0m\n");
-    Print("Built-in Unix Commands:\n");
-    Print("  \033[92mls [-l, -a] [dir]\033[0m   List directory contents with color\n");
-    Print("  \033[92mcd [dir]\033[0m            Change current working directory\n");
-    Print("  \033[92mpwd\033[0m                 Print current working directory\n");
-    Print("  \033[92mcat [file...]\033[0m       Concatenate and display files or devices\n");
-    Print("  \033[92mecho [args...]\033[0m      Display text, expand $USER, $HOME, $VAR\n");
-    Print("  \033[92mmkdir [dir]\033[0m         Create directories\n");
-    Print("  \033[92mtouch [file]\033[0m        Create empty files or update timestamps\n");
-    Print("  \033[92mrm [file]\033[0m           Remove files from the VFS\n");
-    Print("  \033[92mcp <src> <dst>\033[0m      Copy files\n");
-    Print("  \033[92mmv <src> <dst>\033[0m      Move / rename files\n");
-    Print("  \033[92mps\033[0m                  Report snapshot of current processes\n");
-    Print("  \033[92mkill <pid>\033[0m          Send termination signal to process\n");
-    Print("  \033[92mtop\033[0m                 Live process and resource monitor\n");
-    Print("  \033[92mgrep <pat> [file]\033[0m   Search pattern in file or stream\n");
-    Print("  \033[92mhead [-n N] [file]\033[0m  Output the first lines of files\n");
-    Print("  \033[92mtail [-n N] [file]\033[0m  Output the last lines of files\n");
-    Print("  \033[92mwc [file]\033[0m           Count lines, words, and bytes\n");
-    Print("  \033[92mstat <file>\033[0m         Display detailed inode status\n");
-    Print("  \033[92mchmod <octal> <f>\033[0m   Change file permission bits\n");
-    Print("  \033[92mchown <uid:gid> <f>\033[0m Change file owner and group\n");
-    Print("  \033[92mdate\033[0m                Display current system date and time\n");
-    Print("  \033[92mfind [dir] [-name]\033[0m  Search for files in a directory hierarchy\n");
-    Print("  \033[92msort [-n, -r] [f]\033[0m   Sort lines of text files\n");
-    Print("  \033[92muniq [-c] [file]\033[0m    Report or omit repeated lines\n");
-    Print("  \033[92mtee [-a] [file...]\033[0m  Read from stdin and write to stdout & files\n");
-    Print("  \033[92msleep <seconds>\033[0m     Delay for a specified amount of time\n");
-    Print("  \033[92mdf / du\033[0m             Report filesystem disk space usage\n");
-    Print("  \033[92mdiff <f1> <f2>\033[0m      Compare two files line by line\n");
-    Print("  \033[92mhexdump / xxd\033[0m       ASCII / Hexadecimal dump\n");
-    Print("  \033[92mcal / seq\033[0m           Display calendar / print number sequence\n");
-    Print("  \033[92mln [-s] <tgt> <lnk>\033[0m Create hard or symbolic link\n");
-    Print("  \033[92mreadlink <link>\033[0m     Print value of a symbolic link\n");
-    Print("  \033[92mexport [K=V] / env\033[0m  Set or print environment variables\n");
-    Print("  \033[92mK=V / unset K\033[0m       Set or remove a shell variable\n");
-    Print("  \033[92msource <script.sh>\033[0m  Execute shell commands from a script\n");
-    Print("  \033[92mrun <script.HC>\033[0m     Execute a HolyC script with in-kernel JIT\n");
-    Print("  \033[92mbeep [freq] [ms]\033[0m    Simulate PC Speaker terminal audio\n");
-    Print("  \033[92mgodsong\033[0m             TempleOS Divine melody and lyric generator\n");
-    Print("  \033[92mdonut\033[0m               Render TempleOS 3D wireframe ASCII cube\n");
-    Print("  \033[92malias [K=V] / unalias\033[0m Shell aliases subsystem (e.g. alias ll='ls -l')\n");
-    Print("  \033[92mhistory / !n / !!\033[0m   Command history listing & event recall\n");
-    Print("  \033[92mjobs / fg / bg\033[0m      Background job control (e.g. sleep 5 &)\n");
-    Print("  \033[92msysctl [-a | -w]\033[0m    Kernel runtime parameter tunables (/proc/sys/*)\n");
-    Print("  \033[92mtar [-c, -t, -x]\033[0m    POSIX USTAR archive packaging & extraction\n");
-    Print("  \033[92mping / netstat\033[0m      Network ICMP diagnostics & socket monitors\n");
-    Print("  \033[92mcrontab / cron\033[0m      In-kernel scheduled task daemon (/tmp/cron.log)\n");
-    Print("  \033[92mdoldoc / holyless\033[0m   Render TempleOS DolDoc ($FG$, $TR$, $LK$, $BK$)\n");
-    Print("  \033[92mbible / godpassage\033[0m  King James Bible search & Divine random oracle\n");
-    Print("  \033[92mgoddoodle\033[0m           TempleOS 16-color VGA ASCII graphic canvas\n");
-    Print("  \033[92mredsea [inspect,ls]\033[0m 64-bit flat cluster RedSea filesystem inspector\n");
-    Print("  \033[92mmemdump / peek/poke\033[0m Ring-0 raw kernel memory inspector & editor\n");
-    Print("  \033[92mdisasm / u [addr]\033[0m   In-kernel x86-64 machine code disassembler\n");
-    Print("  \033[92mhpm [list,install]\033[0m  Holy Package Manager (Terry Davis repository)\n");
-    Print("  \033[92mcastle [-m]\033[0m         TempleOS Castle Frankenstein 3D raycaster\n");
-    Print("  \033[92mafteregypt\033[0m          Moses at Mount Sinai, Burning Bush & Manna\n");
-    Print("  \033[92mflappy\033[0m              Terminal ASCII physics obstacle game\n");
-    Print("  \033[92mwintile / split\033[0m     TempleOS dual split-pane window manager\n");
-    Print("  \033[92mman / apropos / whatis\033[0m POSIX online manual pages & syscall docs\n");
-    Print("  \033[92mcurl / fetch [URL]\033[0m  HTTP client with header & payload fetching\n");
-    Print("  \033[92msu / sudo / id\033[0m      POSIX multi-user switching & permissions\n");
-    Print("  \033[92mstty [size,raw]\033[0m     Terminal line discipline configuration\n");
-    Print("  \033[92mtest / [ ... ]\033[0m      POSIX conditional expression evaluation\n");
-    Print("  \033[92mflight\033[0m              TempleOS 3D wireframe terrain & cockpit flight simulator\n");
-    Print("  \033[92mmatrix\033[0m              TempleOS green digital code rain visualizer\n");
-    Print("  \033[92mlinecnt\033[0m             TempleOS 100,000 LOC divine limit compliance checker\n");
-    Print("  \033[92mhcbench\033[0m             HolyC JIT compiler throughput & system benchmark\n");
-    Print("  \033[92mgodword [N]\033[0m         Direct random divine vocabulary word generator\n");
-    Print("  \033[92mwhich / type <cmd>\033[0m  Locate command path or show command type\n");
-    Print("  \033[92mhostname [name]\033[0m     Display or update system hostname\n");
-    Print("  \033[92msync\033[0m                Flush dirty VFS filesystem blocks to storage\n");
-    Print("  \033[92mwho / w\033[0m             Show active terminal user sessions & uptime\n");
-    Print("  \033[92mnl [file]\033[0m           Number lines of files or stdin stream\n");
-    Print("  \033[92mxxd [-p] [file]\033[0m     Canonical hex dump and ASCII display\n");
-    Print("  \033[92mtime <cmd>\033[0m          Measure command real, user, and sys execution time\n");
-    Print("  \033[92mclear\033[0m               Clear terminal screen (also Ctrl+L)\n");
-    Print("  \033[92muname [-a]\033[0m          Print operating system name & hardware info\n");
-    Print("  \033[92muptime / whoami\033[0m     Show uptime / print effective user\n");
-    Print("  \033[92mdmesg\033[0m               Print kernel message buffer & boot logs\n");
-    Print("  \033[92med <file>\033[0m           Built-in terminal text editor (ed/nano style)\n");
-    Print("  \033[92mgod [n]\033[0m             Consult Terry Davis's TempleOS Divine Oracle\n");
-    Print("  \033[92mholyc [file.HC]\033[0m     Run HolyC scripts or enter interactive HolyC REPL\n");
-    Print("  \033[92mtheme\033[0m               Toggle TempleOS 16-Color VGA Blue / Dark Unix theme\n");
-    Print("  \033[92mexit / reboot\033[0m       Shut down or reboot the operating system\n");
-    Print("Features: Pipelines (\033[96mcmd1 | cmd2\033[0m), Redirections (\033[96m< in\033[0m, \033[96m> out\033[0m, \033[96m>> out\033[0m), Logical (\033[96m&&\033[0m, \033[96m||\033[0m), Background (\033[96m&\033[0m)\n");
-    Print("\033[93m=========================================================================\033[0m\n");
+    ShellPrintOut("\033[93m======================= HolyC Unix Shell (holysh) =======================\033[0m\n");
+    ShellPrintOut("Built-in Unix Commands:\n");
+    ShellPrintOut("  \033[92mls [-l, -a] [dir]\033[0m   List directory contents with color\n");
+    ShellPrintOut("  \033[92mcd [dir]\033[0m            Change current working directory\n");
+    ShellPrintOut("  \033[92mpwd\033[0m                 Print current working directory\n");
+    ShellPrintOut("  \033[92mcat [file...]\033[0m       Concatenate and display files or devices\n");
+    ShellPrintOut("  \033[92mecho [args...]\033[0m      Display text, expand $USER, $HOME, $VAR\n");
+    ShellPrintOut("  \033[92mmkdir [-p] / rmdir\033[0m  Create directories / remove empty ones\n");
+    ShellPrintOut("  \033[92mtouch [file]\033[0m        Create empty files or update timestamps\n");
+    ShellPrintOut("  \033[92mrm [-r] [-f] [file]\033[0m Remove files and directories\n");
+    ShellPrintOut("  \033[92mcp [-r] <src> <dst>\033[0m Copy files and directories\n");
+    ShellPrintOut("  \033[92mmv <src> <dst>\033[0m      Move / rename files\n");
+    ShellPrintOut("  \033[92mps\033[0m                  Report snapshot of current processes\n");
+    ShellPrintOut("  \033[92mkill <pid>\033[0m          Send termination signal to process\n");
+    ShellPrintOut("  \033[92mtop\033[0m                 Live process and resource monitor\n");
+    ShellPrintOut("  \033[92mgrep [-ivcnqEF] <p> [f]\033[0m Search pattern in file or stream\n");
+    ShellPrintOut("  \033[92mhead [-n N] [file]\033[0m  Output the first lines of files\n");
+    ShellPrintOut("  \033[92mtail [-n N] [file]\033[0m  Output the last lines of files\n");
+    ShellPrintOut("  \033[92mwc [file]\033[0m           Count lines, words, and bytes\n");
+    ShellPrintOut("  \033[92mstat <file>\033[0m         Display detailed inode status\n");
+    ShellPrintOut("  \033[92mchmod <octal> <f>\033[0m   Change file permission bits\n");
+    ShellPrintOut("  \033[92mchown <uid:gid> <f>\033[0m Change file owner and group\n");
+    ShellPrintOut("  \033[92mdate\033[0m                Display current system date and time\n");
+    ShellPrintOut("  \033[92mfind [dir] [-name]\033[0m  Search for files in a directory hierarchy\n");
+    ShellPrintOut("  \033[92msort [-n, -r] [f]\033[0m   Sort lines of text files\n");
+    ShellPrintOut("  \033[92muniq [-c] [file]\033[0m    Report or omit repeated lines\n");
+    ShellPrintOut("  \033[92mtee [-a] [file...]\033[0m  Read from stdin and write to stdout & files\n");
+    ShellPrintOut("  \033[92msleep <seconds>\033[0m     Delay for a specified amount of time\n");
+    ShellPrintOut("  \033[92mdf / du\033[0m             Report filesystem disk space usage\n");
+    ShellPrintOut("  \033[92mdiff <f1> <f2>\033[0m      Compare two files line by line\n");
+    ShellPrintOut("  \033[92mhexdump / xxd\033[0m       ASCII / Hexadecimal dump\n");
+    ShellPrintOut("  \033[92mcal / seq\033[0m           Display calendar / print number sequence\n");
+    ShellPrintOut("  \033[92mln [-s] <tgt> <lnk>\033[0m Create symbolic link\n");
+    ShellPrintOut("  \033[92mreadlink <link>\033[0m     Print value of a symbolic link\n");
+    ShellPrintOut("  \033[92mexport [K=V] / env\033[0m  Set or print environment variables\n");
+    ShellPrintOut("  \033[92mK=V / unset K\033[0m       Set or remove a shell variable\n");
+    ShellPrintOut("  \033[92mread [-r] [name...]\033[0m Read a line of input into variables\n");
+    ShellPrintOut("  \033[92msource <script.sh>\033[0m  Execute shell commands from a script\n");
+    ShellPrintOut("  \033[92mrun <script.HC>\033[0m     Execute a HolyC script with the in-kernel interpreter\n");
+    ShellPrintOut("  \033[92mbeep [freq] [ms]\033[0m    Simulate PC Speaker terminal audio\n");
+    ShellPrintOut("  \033[92mgodsong\033[0m             TempleOS Divine melody and lyric generator\n");
+    ShellPrintOut("  \033[92mdonut\033[0m               Render TempleOS 3D wireframe ASCII cube\n");
+    ShellPrintOut("  \033[92malias [K=V] / unalias\033[0m Shell aliases subsystem (e.g. alias ll='ls -l')\n");
+    ShellPrintOut("  \033[92mhistory / !n / !!\033[0m   Command history listing & event recall\n");
+    ShellPrintOut("  \033[92mjobs / fg / bg\033[0m      Background job control (a job runs to its end at once)\n");
+    ShellPrintOut("  \033[92msysctl [-a | -w]\033[0m    Kernel runtime parameter tunables (/proc/sys/*)\n");
+    ShellPrintOut("  \033[92mtar [-c, -t, -x]\033[0m    POSIX USTAR archive packaging & extraction\n");
+    ShellPrintOut("  \033[92mping / netstat\033[0m      Simulated network diagnostics\n");
+    ShellPrintOut("  \033[92mcrontab / cron\033[0m      Commands repeated at the prompt, between two others\n");
+    ShellPrintOut("  \033[92mdoldoc / holyless\033[0m   Render TempleOS DolDoc ($FG$, $TR$, $LK$, $BK$)\n");
+    ShellPrintOut("  \033[92mbible / godpassage\033[0m  King James Bible search & Divine random oracle\n");
+    ShellPrintOut("  \033[92mgoddoodle\033[0m           TempleOS 16-color VGA ASCII graphic canvas\n");
+    ShellPrintOut("  \033[92mredsea [inspect,ls]\033[0m 64-bit flat cluster RedSea filesystem inspector\n");
+    ShellPrintOut("  \033[92mmemdump / peek/poke\033[0m Inspect and edit 1 MiB of simulated memory\n");
+    ShellPrintOut("  \033[92mdisasm / u [addr]\033[0m   x86-64 disassembler (--hex) and a sample listing\n");
+    ShellPrintOut("  \033[92mhpm [list,install]\033[0m  Holy Package Manager (Terry Davis repository)\n");
+    ShellPrintOut("  \033[92mcastle [-m]\033[0m         TempleOS Castle Frankenstein 3D raycaster\n");
+    ShellPrintOut("  \033[92mafteregypt\033[0m          Moses at Mount Sinai, Burning Bush & Manna\n");
+    ShellPrintOut("  \033[92mflappy\033[0m              Terminal ASCII physics obstacle game\n");
+    ShellPrintOut("  \033[92mwintile / split\033[0m     TempleOS dual split-pane window manager\n");
+    ShellPrintOut("  \033[92mman / apropos / whatis\033[0m POSIX online manual pages & syscall docs\n");
+    ShellPrintOut("  \033[92mcurl / fetch [URL]\033[0m  Simulated HTTP client (nothing leaves the machine)\n");
+    ShellPrintOut("  \033[92msu / sudo / id\033[0m      Switch users (there are no passwords)\n");
+    ShellPrintOut("  \033[92mstty [-a, size]\033[0m     Terminal size and keys\n");
+    ShellPrintOut("  \033[92mtest / [ ... ]\033[0m      POSIX conditional expression evaluation\n");
+    ShellPrintOut("  \033[92mflight\033[0m              TempleOS 3D wireframe terrain & cockpit flight simulator\n");
+    ShellPrintOut("  \033[92mmatrix\033[0m              TempleOS green digital code rain visualizer\n");
+    ShellPrintOut("  \033[92mlinecnt\033[0m             TempleOS 100,000 LOC divine limit compliance checker\n");
+    ShellPrintOut("  \033[92mhcbench\033[0m             HolyC interpreter throughput & system benchmark\n");
+    ShellPrintOut("  \033[92mgodword [N]\033[0m         Direct random divine vocabulary word generator\n");
+    ShellPrintOut("  \033[92mwhich / type <cmd>\033[0m  Locate command path or show command type\n");
+    ShellPrintOut("  \033[92mhostname [name]\033[0m     Display or update system hostname\n");
+    ShellPrintOut("  \033[92msync\033[0m                Write the file system to the --disk image\n");
+    ShellPrintOut("  \033[92mwho / w\033[0m             Show active terminal user sessions & uptime\n");
+    ShellPrintOut("  \033[92mnl [file]\033[0m           Number lines of files or stdin stream\n");
+    ShellPrintOut("  \033[92mxxd [-p] [file]\033[0m     Canonical hex dump and ASCII display\n");
+    ShellPrintOut("  \033[92mtime <cmd>\033[0m          Measure command real, user, and sys execution time\n");
+    ShellPrintOut("  \033[92mclear\033[0m               Clear terminal screen (also Ctrl+L)\n");
+    ShellPrintOut("  \033[92muname [-a]\033[0m          Print operating system name & hardware info\n");
+    ShellPrintOut("  \033[92muptime / whoami\033[0m     Show uptime / print effective user\n");
+    ShellPrintOut("  \033[92mdmesg\033[0m               Print kernel message buffer & boot logs\n");
+    ShellPrintOut("  \033[92med <file>\033[0m           Built-in terminal text editor (ed/nano style)\n");
+    ShellPrintOut("  \033[92mgod [n]\033[0m             Consult Terry Davis's TempleOS Divine Oracle\n");
+    ShellPrintOut("  \033[92mholyc [file.HC]\033[0m     Run HolyC scripts or enter interactive HolyC REPL\n");
+    ShellPrintOut("  \033[92mtheme\033[0m               Toggle TempleOS 16-Color VGA Blue / Dark Unix theme\n");
+    ShellPrintOut("  \033[92mexit / reboot\033[0m       Shut down or reboot the operating system\n");
+    ShellPrintOut("Features: Pipelines (\033[96mcmd1 | cmd2\033[0m), Redirections (\033[96m< in\033[0m, \033[96m> out\033[0m, \033[96m>> out\033[0m), Logical (\033[96m&&\033[0m, \033[96m||\033[0m), Background (\033[96m&\033[0m)\n");
+    ShellPrintOut("\033[93m=========================================================================\033[0m\n");
     g_last_exit_code = 0;
 }
 
@@ -3738,6 +3884,14 @@ I64 ShellExecuteCommand(I64 argc, char **argv) {
     if (argc == 0) return 0;
     const char *cmd = argv[0];
 
+    if (cmd[0] == '\001') {
+        I64 block = atoll(cmd + 1);
+        if (block < 0 || block >= g_block_count) return 0;
+        char *text = HolyCStrDup(g_blocks[block]); /* running it cuts it up */
+        I64 res = ShellRunBody(text);
+        Free(text);
+        return res;
+    }
     if (strcmp(cmd, "return") == 0) {
         if (g_func_depth == 0) {
             Print("holysh: return: can only be used in a function\n");
@@ -3780,6 +3934,7 @@ I64 ShellExecuteCommand(I64 argc, char **argv) {
     }
 
     g_last_exit_code = 0; /* a built-in that reports no failure succeeded */
+    g_out_failed = FALSE;
 
     if (strcmp(cmd, "ls") == 0)          ShellCmdLs(argc, argv);
     else if (strcmp(cmd, "cat") == 0)    ShellCmdCat(argc, argv);
@@ -3787,6 +3942,7 @@ I64 ShellExecuteCommand(I64 argc, char **argv) {
     else if (strcmp(cmd, "cd") == 0)     ShellCmdCd(argc, argv);
     else if (strcmp(cmd, "pwd") == 0)    ShellCmdPwd(argc, argv);
     else if (strcmp(cmd, "mkdir") == 0)  ShellCmdMkdir(argc, argv);
+    else if (strcmp(cmd, "rmdir") == 0)  ShellCmdRmdir(argc, argv);
     else if (strcmp(cmd, "touch") == 0)  ShellCmdTouch(argc, argv);
     else if (strcmp(cmd, "rm") == 0)     ShellCmdRm(argc, argv);
     else if (strcmp(cmd, "cp") == 0)     ShellCmdCp(argc, argv);
@@ -3814,7 +3970,7 @@ I64 ShellExecuteCommand(I64 argc, char **argv) {
     else if (strcmp(cmd, "df") == 0)     ShellCmdDf(argc, argv);
     else if (strcmp(cmd, "du") == 0)     ShellCmdDu(argc, argv);
     else if (strcmp(cmd, "diff") == 0)   ShellCmdDiff(argc, argv);
-    else if (strcmp(cmd, "hexdump") == 0 || strcmp(cmd, "xxd") == 0) ShellCmdHexdump(argc, argv);
+    else if (strcmp(cmd, "hexdump") == 0) ShellCmdHexdump(argc, argv);
     else if (strcmp(cmd, "cal") == 0)    ShellCmdCal(argc, argv);
     else if (strcmp(cmd, "seq") == 0)    ShellCmdSeq(argc, argv);
     else if (strcmp(cmd, "ln") == 0)     ShellCmdLn(argc, argv);
@@ -3825,6 +3981,7 @@ I64 ShellExecuteCommand(I64 argc, char **argv) {
     }
     else if (strcmp(cmd, "env") == 0 || strcmp(cmd, "printenv") == 0) ShellCmdEnv(argc, argv);
     else if (strcmp(cmd, "source") == 0 || strcmp(cmd, ".") == 0) ShellCmdSource(argc, argv);
+    else if (strcmp(cmd, "read") == 0)   ShellCmdRead(argc, argv);
     else if (strcmp(cmd, "run") == 0)    ShellCmdRun(argc, argv);
     else if (strcmp(cmd, "beep") == 0)   ShellCmdBeep(argc, argv);
     else if (strcmp(cmd, "godsong") == 0) ShellCmdGodSong(argc, argv);
@@ -3906,14 +4063,15 @@ I64 ShellExecuteCommand(I64 argc, char **argv) {
     else if (strcmp(cmd, "help") == 0)   ShellCmdHelp(argc, argv);
     else if (strcmp(cmd, "ed") == 0) {
         if (argc > 1) EditorRun((const U8*)argv[1]);
-        else Print("Usage: ed <filename>\n");
+        else {
+            Print("Usage: ed <filename>\n");
+            g_last_exit_code = 1;
+        }
     } else if (strcmp(cmd, "holyc") == 0) {
         if (argc > 2 && (strcmp(argv[1], "-e") == 0 || strcmp(argv[1], "--eval") == 0)) {
-            HolyCEvalString(argv[2]);
-            g_last_exit_code = 0;
+            g_last_exit_code = HolyCEvalString(argv[2]);
         } else if (argc > 1) {
-            HolyCRunScript((const U8*)argv[1]);
-            g_last_exit_code = 0;
+            g_last_exit_code = HolyCRunScript((const U8*)argv[1]);
         } else {
             HolyCRepl();
         }
@@ -3927,17 +4085,27 @@ I64 ShellExecuteCommand(I64 argc, char **argv) {
         return SHELL_EXIT; /* Signal to exit shell loop */
     } else {
         /* Check if argv[0] is a HolyC script in VFS */
-        CTask *t = TaskGetCurrent();
-        I64 inum = VFSResolvePath((const U8*)cmd, t ? t->cwd : (const U8*)"/");
-        if (inum >= 0) {
-            HolyCRunScript((const U8*)cmd);
-            g_last_exit_code = 0;
+        CKernelStat st;
+        if (SysStat((const U8*)cmd, &st) == 0) {
+            if ((st.st_mode & 0170000) != 0100000) {
+                Print("holysh: %s: is not a script\n", cmd);
+                g_last_exit_code = 126;
+                return 126;
+            }
+            size_t n = strlen(cmd);
+            if (n > 3 && strcmp(cmd + n - 3, ".sh") == 0) {
+                char *src_argv[] = { (char*)"source", (char*)cmd, NULL };
+                ShellCmdSource(2, src_argv);
+            } else {
+                g_last_exit_code = HolyCRunScript((const U8*)cmd);
+            }
         } else {
             Print("holysh: command not found: %s (type 'help' for commands)\n", cmd);
             g_last_exit_code = 127;
             return 127;
         }
     }
+    if (g_out_failed && g_last_exit_code == 0) g_last_exit_code = 1;
     return g_last_exit_code;
 }
 
@@ -3990,8 +4158,6 @@ static char *ShellFindUnquoted(char *s, const char *needle) {
     }
     return NULL;
 }
-
-static U0 ShellExpandString(const char *in, char *out, I64 cap);
 
 /* The ')' that closes a '(' whose contents start at `s`, skipping quoted text, or NULL if it is never closed. */
 static const char *ShellMatchParen(const char *s) {
@@ -4177,78 +4343,81 @@ static Bool ShellArith(const char *expr, I64 *out, char *err, size_t err_len) {
 
 /* ---------------- Command substitution: $(command) and `command` ---------------- */
 
-/* Runs `cmd` with its standard output captured into `out`: trailing newlines removed, other newlines as spaces. */
-static U0 ShellCaptureOutput(const char *cmd, char *out, size_t cap) {
-    out[0] = '\0';
+/* A heap copy of n characters. */
+static char *ShellSlice(const char *from, I64 n) {
+    char *out = (char*)MAlloc(n + 1);
+    MemCpy(out, from, n);
+    out[n] = '\0';
+    return out;
+}
+
+/*
+ * Runs `cmd` with its standard output going into a pipe and appends what it wrote, without the newlines at the
+ * end, to `b`. The command sees and may change the shell's variables (there is no separate process to fork).
+ */
+static U0 ShellCaptureOutput(const char *cmd, CShellText *b) {
     if (g_subst_depth >= MAX_SUBST_DEPTH) {
         Print("holysh: command substitution nested too deeply\n");
         g_expand_failed = TRUE;
         return;
     }
     CTask *t = TaskGetCurrent();
-    if (!t) return;
     I64 fds[2];
     if (SysPipe(fds) < 0) {
         Print("holysh: command substitution: cannot create pipe\n");
         g_expand_failed = TRUE;
         return;
     }
-    char line[512];
-    snprintf(line, sizeof(line), "%s", cmd);
-    /* A substitution written over several lines (one holding a here-document, say) runs like a script */
-    char *script = strchr(cmd, '\n') ? HolyCStrDup(cmd) : NULL;
-
+    char *script = HolyCStrDup(cmd);
     I64 saved_stdout = t->fd_table[STDOUT_FILENO];
     t->fd_table[STDOUT_FILENO] = t->fd_table[fds[1]];
     g_subst_depth++;
     g_subst_count++;
-    if (script) {
-        ShellRunScriptText(script, "$(...)");
-        Free(script);
-    } else {
-        ShellExecuteCommandLine(line);
-    }
+    /* A substitution written over several lines (one holding a here-document, say) runs like a script */
+    if (strchr(cmd, '\n')) ShellRunScriptText(script, "$(...)");
+    else ShellExecuteCommandLine(script);
+    Free(script);
     g_subst_depth--;
     t->fd_table[STDOUT_FILENO] = saved_stdout;
     SysClose(fds[1]);
 
-    size_t n = 0;
-    while (n + 1 < cap) {
-        I64 r = SysRead(fds[0], (U8*)out + n, (I64)(cap - 1 - n));
-        if (r <= 0) break;
-        n += (size_t)r;
-    }
+    I64 n = 0;
+    char *text = (char*)SysReadAll(fds[0], &n);
     SysClose(fds[0]);
-    out[n] = '\0';
-    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = '\0';
-    for (size_t i = 0; i < n; ++i) {
-        if (out[i] == '\n' || out[i] == '\r' || out[i] == '\t') out[i] = ' ';
+    if (!text) {
+        g_expand_failed = TRUE;
+        return;
     }
+    n = (I64)strlen(text); /* a NUL byte cannot be part of a word */
+    while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r')) n--;
+    ShellAppendN(b, text, n);
+    Free(text);
 }
 
-static U0 ShellAppend(char *buf, I64 *len, I64 cap, const char *text) {
-    while (*text && *len < cap - 1) buf[(*len)++] = *text++;
-    buf[*len] = '\0';
+/* The } that closes a ${ whose text starts at `s`, skipping nested ${...}; or NULL. */
+static const char *ShellMatchBrace(const char *s) {
+    I64 depth = 1;
+    for (; *s; ++s) {
+        if (*s == '\\' && s[1]) ++s;
+        else if (*s == '$' && s[1] == '{') { depth++; ++s; }
+        else if (*s == '}' && --depth == 0) return s;
+    }
+    return NULL;
 }
 
 /*
- * Expands the $-construct or `command` at *pp into buf (length *len, capacity cap) and advances *pp past it.
+ * Expands the $-construct or `command` at *pp, appends the result to b and advances *pp past it.
  * Handles $NAME, $?, $0-$9, ${NAME}, ${NAME:-word}, ${#NAME}, $((expression)), $(command) and `command`.
  * Returns FALSE, consuming nothing, when *pp does not start one (a lone '$', or an unclosed construct).
  */
-static Bool ShellExpandAt(const char **pp, char *buf, I64 *len, I64 cap) {
+static Bool ShellExpandAt(const char **pp, CShellText *b) {
     const char *p = *pp;
     if (*p == '`') {
         const char *close = strchr(p + 1, '`');
         if (!close) return FALSE;
-        char cmd[512];
-        I64 n = (I64)(close - (p + 1));
-        if (n > (I64)sizeof(cmd) - 1) n = sizeof(cmd) - 1;
-        memcpy(cmd, p + 1, (size_t)n);
-        cmd[n] = '\0';
-        char result[1024];
-        ShellCaptureOutput(cmd, result, sizeof(result));
-        ShellAppend(buf, len, cap, result);
+        char *cmd = ShellSlice(p + 1, close - (p + 1));
+        ShellCaptureOutput(cmd, b);
+        Free(cmd);
         *pp = close + 1;
         return TRUE;
     }
@@ -4260,108 +4429,328 @@ static Bool ShellExpandAt(const char **pp, char *buf, I64 *len, I64 cap) {
         const char *inner = p + 2;
         I64 n = (I64)(close - inner);
         if (p[2] == '(' && n >= 2 && inner[n - 1] == ')') {
-            /* $(( expression )) */
-            char expr[512];
-            I64 en = n - 2;
-            if (en > (I64)sizeof(expr) - 1) en = sizeof(expr) - 1;
-            memcpy(expr, inner + 1, (size_t)en);
-            expr[en] = '\0';
-            /* $VAR, ${...} and $(command) inside the expression expand first, as in other shells */
-            char expanded[512];
-            ShellExpandString(expr, expanded, sizeof(expanded));
+            /* $(( expression )): $VAR, ${...} and $(command) inside it expand first, as in other shells */
+            char *expr = ShellSlice(inner + 1, n - 2);
+            char *expanded = ShellExpandString(expr);
             I64 v = 0;
             char err[64];
             if (!g_expand_failed && ShellArith(expanded, &v, err, sizeof(err))) {
                 char num[32];
                 snprintf(num, sizeof(num), "%lld", (long long)v);
-                ShellAppend(buf, len, cap, num);
+                ShellAppend(b, num);
             } else if (!g_expand_failed) {
                 Print("holysh: $((%s)): %s\n", expr, err);
                 g_expand_failed = TRUE;
             }
+            Free(expanded);
+            Free(expr);
         } else {
-            char cmd[512];
-            if (n > (I64)sizeof(cmd) - 1) n = sizeof(cmd) - 1;
-            memcpy(cmd, inner, (size_t)n);
-            cmd[n] = '\0';
-            char result[1024];
-            ShellCaptureOutput(cmd, result, sizeof(result));
-            ShellAppend(buf, len, cap, result);
+            char *cmd = ShellSlice(inner, n);
+            ShellCaptureOutput(cmd, b);
+            Free(cmd);
         }
         *pp = close + 1;
         return TRUE;
     }
 
     if (p[1] == '{') {
-        const char *close = strchr(p + 2, '}');
+        const char *close = ShellMatchBrace(p + 2);
         if (!close) return FALSE;
-        char body[256];
-        I64 n = (I64)(close - (p + 2));
-        if (n > (I64)sizeof(body) - 1) n = sizeof(body) - 1;
-        memcpy(body, p + 2, (size_t)n);
-        body[n] = '\0';
-        if (body[0] == '#') {
-            const char *val = ShellGetEnv(body + 1);
+        char *body = ShellSlice(p + 2, close - (p + 2));
+        char *name = body[0] == '#' && body[1] ? body + 1 : body;
+        char *dflt = NULL;
+        size_t n = strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789");
+        if (n == 0 && *name && strchr("?#@*", *name)) n = 1;
+        if (name == body && n > 0 && strncmp(name + n, ":-", 2) == 0) {
+            dflt = name + n + 2;
+        } else if (n == 0 || name[n]) {
+            Print("holysh: ${%s}: not supported (only ${NAME}, ${NAME:-word} and ${#NAME} are)\n", body);
+            g_expand_failed = TRUE;
+            Free(body);
+            *pp = close + 1;
+            return TRUE;
+        }
+        name[n] = '\0';
+        const char *val = ShellGetEnv(name[0] == '*' ? "@" : name);
+        if (name != body) {
             char num[32];
             snprintf(num, sizeof(num), "%zu", val ? strlen(val) : (size_t)0);
-            ShellAppend(buf, len, cap, num);
-        } else {
-            char *dflt = strstr(body, ":-");
-            if (dflt) *dflt = '\0';
-            const char *val = ShellGetEnv(body);
-            if ((!val || !*val) && dflt) {
-                char word[256];
-                ShellExpandString(dflt + 2, word, sizeof(word));
-                ShellAppend(buf, len, cap, word);
-            } else if (val) {
-                ShellAppend(buf, len, cap, val);
-            }
+            ShellAppend(b, num);
+        } else if ((!val || !*val) && dflt) {
+            char *word = ShellExpandWord(dflt);
+            ShellAppend(b, word);
+            Free(word);
+        } else if (val) {
+            ShellAppend(b, val);
         }
+        Free(body);
         *pp = close + 1;
         return TRUE;
     }
 
-    char name[64];
-    I64 ni = 0;
     const char *q = p + 1;
     if (*q == '?' || *q == '#' || *q == '@' || *q == '*' || isdigit((unsigned char)*q)) {
-        name[ni++] = (*q == '*') ? '@' : *q; /* $* and $@ both give the arguments joined by spaces */
         q++;
     } else if (isalpha((unsigned char)*q) || *q == '_') {
-        while ((isalnum((unsigned char)*q) || *q == '_') && ni < 63) name[ni++] = *q++;
+        while (isalnum((unsigned char)*q) || *q == '_') q++;
     } else {
         return FALSE;
     }
-    name[ni] = '\0';
-    const char *val = ShellGetEnv(name);
-    if (val) ShellAppend(buf, len, cap, val);
+    char *name = ShellSlice(p + 1, q - (p + 1));
+    const char *val = ShellGetEnv(name[0] == '*' ? "@" : name); /* $* and $@ both give the arguments joined by spaces */
+    if (val) ShellAppend(b, val);
+    Free(name);
     *pp = q;
     return TRUE;
 }
 
+/* Whether a backslash inside double quotes, before this character, is dropped and the character kept as it is. */
+static Bool ShellIsEscapable(char c) {
+    return c == '$' || c == '`' || c == '"' || c == '\\';
+}
+
 /*
- * Expands `in` into `out`: removes quotes, expands $-constructs and `command` outside single quotes, and keeps
- * whitespace (used for the word list of `for`, and for ${NAME:-word}).
+ * Expands `in` to a new heap string the caller frees: removes quotes, expands $-constructs and `command` outside
+ * single quotes, and keeps whitespace (used where one word is wanted: a case word, a file name, ${NAME:-word}).
  */
-static U0 ShellExpandString(const char *in, char *out, I64 cap) {
-    I64 oi = 0;
+static char *ShellExpandString(const char *in) {
+    CShellText b = { NULL, 0, 0 };
+    ShellAppend(&b, "");
     char quote = 0;
     const char *p = in;
-    out[0] = '\0';
     while (*p) {
-        if (quote != '\'' && *p == '\\' && (p[1] == '$' || p[1] == '`' || p[1] == '"' || p[1] == '\\')) {
-            p++;
-            if (oi < cap - 1) out[oi++] = *p;
-            p++;
+        if (quote != '\'' && *p == '\\' && p[1] && (!quote || ShellIsEscapable(p[1]))) {
+            ShellAppendN(&b, p + 1, 1);
+            p += 2;
             continue;
         }
         if (!quote && (*p == '\'' || *p == '"')) { quote = *p++; continue; }
         if (quote && *p == quote) { quote = 0; p++; continue; }
-        if (quote != '\'' && (*p == '$' || *p == '`') && ShellExpandAt(&p, out, &oi, cap)) continue;
-        if (oi < cap - 1) out[oi++] = *p;
-        p++;
+        if (quote != '\'' && (*p == '$' || *p == '`') && ShellExpandAt(&p, &b)) continue;
+        ShellAppendN(&b, p++, 1);
     }
-    out[oi] = '\0';
+    return b.text;
+}
+
+/* ShellExpandString for a file name or a value: an unquoted ~ or ~/ at the start is the home directory. */
+static char *ShellExpandWord(const char *in) {
+    char *text = ShellExpandString(in);
+    const char *home = ShellGetEnv("HOME");
+    if (!text || !home || in[0] != '~' || (in[1] && in[1] != '/')) return text;
+    CShellText b = { NULL, 0, 0 };
+    ShellAppend(&b, home);
+    ShellAppend(&b, text + 1);
+    Free(text);
+    return b.text;
+}
+
+/* Like ShellExpandString for a case pattern: a quoted * ? [ or \\ gets a backslash, so it stands for itself. */
+static char *ShellExpandPattern(const char *in) {
+    CShellText b = { NULL, 0, 0 };
+    ShellAppend(&b, "");
+    char quote = 0;
+    const char *p = in;
+    while (*p) {
+        if (quote != '\'' && *p == '\\' && p[1] && (!quote || ShellIsEscapable(p[1]))) {
+            ShellAppendN(&b, p, 2);
+            p += 2;
+            continue;
+        }
+        if (!quote && (*p == '\'' || *p == '"')) { quote = *p++; continue; }
+        if (quote && *p == quote) { quote = 0; p++; continue; }
+        I64 from = b.len;
+        if (quote != '\'' && (*p == '$' || *p == '`') && ShellExpandAt(&p, &b)) {
+            if (!quote) continue;
+            char *val = ShellSlice(b.text + from, b.len - from); /* a quoted value is literal */
+            b.len = from;
+            for (const char *v = val; *v; ++v) {
+                if (strchr("*?[\\", *v)) ShellAppendN(&b, "\\", 1);
+                ShellAppendN(&b, v, 1);
+            }
+            Free(val);
+            continue;
+        }
+        if (quote && strchr("*?[\\", *p)) ShellAppendN(&b, "\\", 1);
+        ShellAppendN(&b, p++, 1);
+    }
+    return b.text;
+}
+
+/* The words of a command, each a heap string. */
+class CShellWords {
+    char **v; /* ends with NULL */
+    I64 n;
+    I64 cap;
+};
+
+static U0 ShellAddWord(CShellWords *w, const char *text) {
+    if (w->n >= MAX_ARGS) {
+        if (!g_expand_failed) Print("holysh: more than %d words in a command\n", MAX_ARGS);
+        g_expand_failed = TRUE;
+        return;
+    }
+    if (w->n + 2 > w->cap) {
+        w->cap = Max(w->cap * 2, 16);
+        char **grown = (char**)MAlloc(w->cap * (I64)sizeof(char*));
+        MemCpy(grown, w->v, w->n * (I64)sizeof(char*));
+        Free(w->v);
+        w->v = grown;
+    }
+    w->v[w->n++] = HolyCStrDup(text);
+    w->v[w->n] = NULL;
+}
+
+static U0 ShellFreeWords(CShellWords *w) {
+    for (I64 i = 0; i < w->n; ++i) Free(w->v[i]);
+    Free(w->v);
+}
+
+static int ShellWordCompare(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Adds every existing path that `pat`, a pattern with \ before literal characters, matches from `done` on. */
+static U0 ShellGlobWalk(CShellWords *w, const char *done, const char *pat) {
+    while (*pat == '/') { /* keep the slashes as they are written */
+        char *next = (char*)MAlloc((I64)strlen(done) + 2);
+        sprintf(next, "%s/", done);
+        ShellGlobWalk(w, next, pat + 1);
+        Free(next);
+        return;
+    }
+    const char *slash = strchr(pat, '/');
+    char *part = ShellSlice(pat, slash ? slash - pat : (I64)strlen(pat));
+    CTask *t = TaskGetCurrent();
+    SysEnter(t);
+    CVFSInode *dir = VFSGetInode(SysLeave(VFSResolvePath((const U8*)(*done ? done : "."), t->cwd)));
+    if (dir && dir->type == VFS_DIRECTORY && (VFSAccessBits(dir, t->uid, t->gid) & 5) == 5) {
+        for (I64 i = 0; i < dir->num_children && !g_expand_failed; ++i) {
+            const char *name = (const char*)VFSGetInode(dir->children[i])->name;
+            if (name[0] == '.' && part[0] != '.') continue;
+            if (!ShellGlobMatch(part, name)) continue;
+            char *path = (char*)MAlloc((I64)(strlen(done) + strlen(name)) + 1);
+            sprintf(path, "%s%s", done, name);
+            if (slash) ShellGlobWalk(w, path, slash);
+            else ShellAddWord(w, path);
+            Free(path);
+        }
+        /* . and .. are not entries of the directory */
+        if (slash && (strcmp(part, ".") == 0 || strcmp(part, "..") == 0)) {
+            char *path = (char*)MAlloc((I64)strlen(done) + 3);
+            sprintf(path, "%s%s", done, part);
+            ShellGlobWalk(w, path, slash);
+            Free(path);
+        }
+    }
+    Free(part);
+}
+
+/* Ends the word being built: adds it, or when it is a pattern the files that match it (itself when none does). */
+static U0 ShellEndWord(CShellWords *w, CShellText *word, CShellText *pat, Bool is_glob) {
+    I64 before = w->n;
+    if (is_glob) {
+        ShellGlobWalk(w, "", pat->text);
+        qsort(w->v + before, (size_t)(w->n - before), sizeof(char*), ShellWordCompare);
+    }
+    if (w->n == before) ShellAddWord(w, word->text);
+    word->len = pat->len = 0;
+}
+
+/*
+ * Splits a command into words. Single quotes keep text literal; double quotes keep spaces but expand $ and `; a
+ * backslash keeps the next character. The result of an unquoted $-construct or `command` is split at whitespace,
+ * except in NAME=value, and an unquoted * ? or [ makes a word a file name pattern. A word that came only from an
+ * unquoted expansion which produced nothing is dropped, as in POSIX shells.
+ */
+static CShellWords ShellSplitWords(const char *p) {
+    CShellWords w = { NULL, 0, 0 };
+    CShellText word = { NULL, 0, 0 }, pat = { NULL, 0, 0 }; /* pat is word with its literal * ? [ \ escaped */
+    Bool leading = TRUE; /* only assignments so far */
+    ShellAddWord(&w, "");
+    Free(w.v[0]);
+    w.v[w.n = 0] = NULL; /* an empty list still has its NULL */
+    while (*p && !g_expand_failed) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        Bool have = FALSE;     /* there is a word, even if it is empty */
+        Bool is_glob = FALSE;
+        Bool assign = ShellIsAssignment(p);
+        leading = leading && assign;
+        char quote = 0;
+        if (leading) { /* NAME=~/file: the name first, so that the ~ is at the start of what follows */
+            I64 name_len = (I64)(strchr(p, '=') - p) + 1;
+            ShellAppendN(&word, p, name_len);
+            ShellAppendN(&pat, p, name_len);
+            have = TRUE;
+            p += name_len;
+        }
+        const char *home = ShellGetEnv("HOME");
+        if (*p == '~' && (!p[1] || p[1] == '/' || isspace((unsigned char)p[1])) && home) { /* ~ and ~/file */
+            ShellAppend(&word, home);
+            ShellAppend(&pat, home);
+            have = TRUE;
+            p++;
+        }
+        while (*p && (quote || !isspace((unsigned char)*p)) && !g_expand_failed) {
+            char c = *p;
+            Bool literal = quote != 0;
+            if (quote != '\'' && c == '\\' && p[1] && (!quote || ShellIsEscapable(p[1]))) {
+                c = p[1];
+                literal = TRUE;
+                p += 2;
+            } else if (!quote && (c == '\'' || c == '"')) {
+                quote = c;
+                have = TRUE;
+                p++;
+                continue;
+            } else if (quote && c == quote) {
+                quote = 0;
+                p++;
+                continue;
+            } else if (quote != '\'' && (c == '$' || c == '`')) {
+                CShellText val = { NULL, 0, 0 };
+                if (ShellExpandAt(&p, &val)) {
+                    for (I64 i = 0; i < val.len; ++i) {
+                        char v = val.text[i];
+                        if (!quote && !assign && isspace((unsigned char)v)) {
+                            if (have) ShellEndWord(&w, &word, &pat, is_glob);
+                            have = is_glob = FALSE;
+                            continue;
+                        }
+                        have = TRUE;
+                        if (v == '*' || v == '?' || v == '[' || v == '\\') {
+                            if (quote || assign || v == '\\') ShellAppendN(&pat, "\\", 1);
+                            else is_glob = TRUE;
+                        }
+                        ShellAppendN(&word, &v, 1);
+                        ShellAppendN(&pat, &v, 1);
+                    }
+                    Free(val.text);
+                    continue;
+                }
+                Free(val.text);
+                p++;
+            } else {
+                p++;
+            }
+            have = TRUE;
+            if (c == '*' || c == '?' || c == '[' || c == '\\') {
+                if (literal || assign || c == '\\') ShellAppendN(&pat, "\\", 1);
+                else is_glob = TRUE;
+            }
+            ShellAppendN(&word, &c, 1);
+            ShellAppendN(&pat, &c, 1);
+        }
+        if (have) {
+            ShellAppend(&word, ""); /* an empty word still needs its NUL */
+            ShellAppend(&pat, "");
+            if (word.len == 0) word.text[0] = pat.text[0] = '\0';
+            ShellEndWord(&w, &word, &pat, is_glob && !g_expand_failed);
+        }
+    }
+    Free(word.text);
+    Free(pat.text);
+    return w;
 }
 
 /*
@@ -4386,17 +4775,15 @@ static I64 ShellHexValue(char c) {
 
 /*
  * Expands a here-document body: $-constructs and `command` are replaced; \$ \` and \\ stand for the character;
- * a backslash before a newline joins the lines; quotes are ordinary characters. Returns FALSE if the result
- * does not fit in `out`.
+ * a backslash before a newline joins the lines; quotes are ordinary characters. Returns a heap string.
  */
-static Bool ShellExpandHeredoc(const char *in, char *out, I64 cap) {
-    I64 oi = 0;
+static char *ShellExpandHeredoc(const char *in) {
+    CShellText b = { NULL, 0, 0 };
+    ShellAppend(&b, "");
     const char *p = in;
-    out[0] = '\0';
     while (*p) {
         if (*p == '\\' && (p[1] == '$' || p[1] == '`' || p[1] == '\\')) {
-            if (oi >= cap - 1) return FALSE;
-            out[oi++] = p[1];
+            ShellAppendN(&b, p + 1, 1);
             p += 2;
             continue;
         }
@@ -4404,15 +4791,10 @@ static Bool ShellExpandHeredoc(const char *in, char *out, I64 cap) {
             p += 2;
             continue;
         }
-        if ((*p == '$' || *p == '`') && ShellExpandAt(&p, out, &oi, cap)) {
-            if (oi >= cap - 1) return FALSE;
-            continue;
-        }
-        if (oi >= cap - 1) return FALSE;
-        out[oi++] = *p++;
+        if ((*p == '$' || *p == '`') && ShellExpandAt(&p, &b)) continue;
+        ShellAppendN(&b, p++, 1);
     }
-    out[oi] = '\0';
-    return TRUE;
+    return b.text;
 }
 
 /*
@@ -4427,8 +4809,8 @@ static Bool ShellMaterializeHeredoc(char mode, const char *hex, I64 len, char *p
     const char *text = body;
     char *expanded = NULL;
     if (mode == 'E') {
-        expanded = (char*)MAlloc(HEREDOC_EXPANDED_MAX);
-        if (!ShellExpandHeredoc(body, expanded, HEREDOC_EXPANDED_MAX)) {
+        expanded = ShellExpandHeredoc(body);
+        if ((I64)strlen(expanded) >= HEREDOC_EXPANDED_MAX) {
             Print("holysh: here-document: longer than %d characters once expanded\n", HEREDOC_EXPANDED_MAX - 1);
             Free(expanded);
             Free(body);
@@ -4565,12 +4947,10 @@ static I64 ShellCallFunction(I64 idx, I64 argc, char **argv) {
     }
     static const char *params[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "#", "@" };
     const I64 n_params = (I64)(sizeof(params) / sizeof(params[0]));
-    char saved[11][MAX_PATH_LEN];
-    Bool had[11];
+    char *saved[11];
     for (I64 i = 0; i < n_params; ++i) {
         const char *v = ShellGetEnv(params[i]);
-        had[i] = v != NULL;
-        snprintf(saved[i], sizeof(saved[i]), "%s", v ? v : "");
+        saved[i] = v ? HolyCStrDup(v) : NULL;
     }
     for (I64 i = 1; i <= 9; ++i) {
         if (i < argc) ShellSetEnv(params[i - 1], argv[i]);
@@ -4579,13 +4959,13 @@ static I64 ShellCallFunction(I64 idx, I64 argc, char **argv) {
     char count[16];
     snprintf(count, sizeof(count), "%lld", (long long)(argc - 1));
     ShellSetEnv("#", count);
-    char all[MAX_PATH_LEN];
-    all[0] = '\0';
+    CShellText all = { NULL, 0, 0 };
     for (I64 i = 1; i < argc; ++i) {
-        size_t len = strlen(all);
-        snprintf(all + len, sizeof(all) - len, "%s%s", i > 1 ? " " : "", argv[i]);
+        if (i > 1) ShellAppend(&all, " ");
+        ShellAppend(&all, argv[i]);
     }
-    ShellSetEnv("@", all);
+    ShellSetEnv("@", all.text);
+    Free(all.text);
 
     char body[1024];
     snprintf(body, sizeof(body), "%s", g_funcs[idx].body);
@@ -4597,8 +4977,9 @@ static I64 ShellCallFunction(I64 idx, I64 argc, char **argv) {
     g_loop_depth = saved_loop_depth;
 
     for (I64 i = 0; i < n_params; ++i) {
-        if (had[i]) ShellSetEnv(params[i], saved[i]);
+        if (saved[i]) ShellSetEnv(params[i], saved[i]);
         else ShellUnsetEnv(params[i]);
+        Free(saved[i]);
     }
     if (r == SHELL_EXIT) return SHELL_EXIT;
     if (r == SHELL_RETURN || SHELL_IS_JUMP(r)) r = g_last_exit_code;
@@ -4615,11 +4996,36 @@ static Bool ShellIsAssignment(const char *word) {
 }
 
 /*
+ * cmd &: there is no preemption, so the job runs to its end before the prompt comes back. It then stays in the job
+ * list as Done, with its exit status, until jobs or fg reports it.
+ */
+static U0 ShellRunJob(const char *cmdline, I64 argc, char **argv) {
+    I64 pid = TaskSpawn((const U8*)argv[0], NULL, NULL, TaskGetCurrent()->pid);
+    I64 jid = pid > 0 ? JobAdd(pid, cmdline) : -1;
+    if (jid < 0) {
+        Print("holysh: cannot start a job: %s\n", KErrStr(pid > 0 ? K_EAGAIN : pid));
+        g_last_exit_code = 1;
+        return;
+    }
+    ShellPrintOut("[%lld] %lld\n", (long long)jid, (long long)pid);
+    I64 res = ShellExecuteCommand(argc, argv);
+    if (SHELL_IS_JUMP(res)) res = g_last_exit_code; /* exit in a job ends the job only */
+    TaskFinish(pid, g_interrupted ? 130 : res);
+    CJob *j = JobGet(jid);
+    if (j) j->status = JOB_DONE;
+    g_last_exit_code = 0;
+}
+
+/*
  * Parse and execute command with pipe and redirection support
  */
 I64 ShellExecutePipeline(char *cmdline) {
     while (*cmdline && isspace((unsigned char)*cmdline)) cmdline++;
     if (!*cmdline) return 0;
+    if (g_interrupted) { /* Ctrl+C ends the whole command line */
+        g_last_exit_code = 130;
+        return 130;
+    }
 
     /* Check for trailing background operator '&' */
     Bool is_bg = FALSE;
@@ -4627,6 +5033,7 @@ I64 ShellExecutePipeline(char *cmdline) {
     while (clen > 0 && isspace((unsigned char)cmdline[clen - 1])) clen--;
     if (clen > 0 && cmdline[clen - 1] == '&') {
         is_bg = TRUE;
+        while (clen > 1 && isspace((unsigned char)cmdline[clen - 2])) clen--;
         cmdline[clen - 1] = '\0';
     }
 
@@ -4641,7 +5048,8 @@ I64 ShellExecutePipeline(char *cmdline) {
         I64 pipe_fds[2];
         if (SysPipe(pipe_fds) < 0) {
             Print("holysh: error creating pipe\n");
-            return -1;
+            g_last_exit_code = 1;
+            return 1;
         }
 
         /* Save stdout and stdin */
@@ -4745,16 +5153,31 @@ I64 ShellExecutePipeline(char *cmdline) {
         char target[MAX_PATH_LEN] = "";
         if (!dup) {
             while (*q && isspace((unsigned char)*q)) q++;
-            I64 ti = 0;
+            const char *from = q;
             char quote = 0;
             while (*q && (quote || (!isspace((unsigned char)*q) && *q != '<' && *q != '>' && *q != ';' && *q != '|'))) {
-                if (!quote && (*q == '\'' || *q == '"')) { quote = *q++; continue; }
-                if (quote && *q == quote) { quote = 0; q++; continue; }
-                if (ti < MAX_PATH_LEN - 1) target[ti++] = *q;
+                if (quote != '\'' && *q == '\\' && q[1]) q++;
+                else if (quote ? *q == quote : (*q == '\'' || *q == '"')) quote = quote ? 0 : *q;
+                else if (quote != '\'' && *q == '$' && q[1] == '(') {
+                    const char *close = ShellMatchParen(q + 2);
+                    if (close) q = (char*)close;
+                }
                 q++;
             }
-            target[ti] = '\0';
-            if (ti == 0) {
+            Bool written = q > from;
+            if (written) {
+                char *raw = ShellSlice(from, q - from);
+                g_expand_failed = FALSE;
+                char *name = ShellExpandWord(raw);
+                if (g_expand_failed) redirect_failed = TRUE;
+                else if (strlen(name) >= sizeof(target) || !*name) {
+                    Print("holysh: '%.60s': %s\n", raw, *name ? KErrStr(K_ENAMETOOLONG) : "the file name is empty");
+                    redirect_failed = TRUE;
+                } else strcpy(target, name);
+                Free(name);
+                Free(raw);
+            }
+            if (!written) {
                 Print("holysh: syntax error: redirection without a file name\n");
                 if (heredoc_path[0]) SysUnlink((const U8*)heredoc_path);
                 g_last_exit_code = 2;
@@ -4790,31 +5213,31 @@ I64 ShellExecutePipeline(char *cmdline) {
     }
 
     if (in_file[0] != '\0') {
-        redir_in_fd = SysOpen((const U8*)in_file, O_RDONLY);
+        redir_in_fd = redirect_failed ? -1 : SysOpen((const U8*)in_file, O_RDONLY);
         if (redir_in_fd >= 0 && t) {
             t->fd_table[STDIN_FILENO] = t->fd_table[redir_in_fd];
-        } else {
-            Print("holysh: cannot open input file '%s'\n", in_file);
+        } else if (!redirect_failed) {
+            Print("holysh: cannot open input file '%s': %s\n", in_file, KErrStr(redir_in_fd));
             redirect_failed = TRUE;
         }
     }
 
-    if (out_file[0] != '\0') {
+    if (out_file[0] != '\0' && !redirect_failed) {
         I64 flags = O_CREAT | O_WRONLY | (is_append ? O_APPEND : O_TRUNC);
         redir_fd = SysOpen((const U8*)out_file, flags);
         if (redir_fd >= 0 && t) {
             t->fd_table[STDOUT_FILENO] = t->fd_table[redir_fd];
         } else {
-            Print("holysh: cannot open output file '%s'\n", out_file);
+            Print("holysh: cannot open output file '%s': %s\n", out_file, KErrStr(redir_fd));
             redirect_failed = TRUE;
         }
     }
 
-    if (err_file[0] != '\0') {
+    if (err_file[0] != '\0' && !redirect_failed) {
         I64 flags = O_CREAT | O_WRONLY | (err_append ? O_APPEND : O_TRUNC);
         redir_err_fd = SysOpen((const U8*)err_file, flags);
         if (redir_err_fd < 0) {
-            Print("holysh: cannot open output file '%s'\n", err_file);
+            Print("holysh: cannot open output file '%s': %s\n", err_file, KErrStr(redir_err_fd));
             redirect_failed = TRUE;
         }
     }
@@ -4838,73 +5261,11 @@ I64 ShellExecutePipeline(char *cmdline) {
         g_print_hook = ShellErrHook;
     }
 
-    /*
-     * Split into words. Single quotes keep text literal; double quotes keep spaces but expand $ and `;
-     * unquoted $-constructs and `command` expand in place. A word that came only from an unquoted expansion
-     * which produced nothing is dropped, as in POSIX shells. The words live on this call's stack, because a
-     * command substitution runs a nested pipeline while this one is still being split.
-     */
-    char words[MAX_ARGS][256];
-    char *argv[MAX_ARGS];
-    I64 argc = 0;
     I64 subst_before = g_subst_count;
     g_expand_failed = FALSE;
-    const char *p = cmdline;
-    while (*p && argc < MAX_ARGS - 1) {
-        while (*p && isspace((unsigned char)*p)) p++;
-        if (!*p) break;
-
-        char *w = words[argc];
-        I64 wi = 0;
-        I64 cap = (I64)sizeof(words[argc]);
-        Bool quoted = FALSE;
-        Bool expanded = FALSE;
-        w[0] = '\0';
-
-        while (*p && !isspace((unsigned char)*p)) {
-            if (*p == '\'') {
-                quoted = TRUE;
-                p++;
-                while (*p && *p != '\'') {
-                    if (wi < cap - 1) w[wi++] = *p;
-                    p++;
-                }
-                if (*p == '\'') p++;
-            } else if (*p == '"') {
-                quoted = TRUE;
-                p++;
-                while (*p && *p != '"') {
-                    if (*p == '\\' && (p[1] == '$' || p[1] == '`' || p[1] == '"' || p[1] == '\\')) {
-                        p++;
-                        if (wi < cap - 1) w[wi++] = *p;
-                        p++;
-                        continue;
-                    }
-                    if ((*p == '$' || *p == '`') && ShellExpandAt(&p, w, &wi, cap)) {
-                        expanded = TRUE;
-                        continue;
-                    }
-                    if (wi < cap - 1) w[wi++] = *p;
-                    p++;
-                }
-                if (*p == '"') p++;
-            } else if (*p == '\\' && (p[1] == '$' || p[1] == '`')) {
-                p++;
-                if (wi < cap - 1) w[wi++] = *p;
-                p++;
-            } else if ((*p == '$' || *p == '`') && ShellExpandAt(&p, w, &wi, cap)) {
-                expanded = TRUE;
-            } else {
-                if (wi < cap - 1) w[wi++] = *p;
-                p++;
-            }
-            w[wi] = '\0';
-        }
-        w[wi] = '\0';
-        if (wi == 0 && expanded && !quoted) continue;
-        argv[argc++] = w;
-    }
-    argv[argc] = NULL;
+    CShellWords words = redirect_failed ? ShellSplitWords("") : ShellSplitWords(cmdline);
+    char **argv = words.v;
+    I64 argc = words.n;
 
     if (g_expand_failed || redirect_failed) {
         /* The expansion or redirection already said what went wrong; do not run the command. */
@@ -4916,8 +5277,7 @@ I64 ShellExecutePipeline(char *cmdline) {
     /* Leading NAME=value words: alone they set shell variables; before a command, only for that command. */
     I64 n_assign = 0;
     while (n_assign < argc && ShellIsAssignment(argv[n_assign])) n_assign++;
-    char saved_vals[MAX_ARGS][MAX_PATH_LEN];
-    Bool had_val[MAX_ARGS];
+    char **saved_vals = NULL;
     I64 res_assign = -1;
     if (n_assign > 0 && n_assign == argc) {
         for (I64 i = 0; i < n_assign; ++i) {
@@ -4929,12 +5289,12 @@ I64 ShellExecutePipeline(char *cmdline) {
         res_assign = g_last_exit_code;
         argc = 0;
     } else if (n_assign > 0) {
+        saved_vals = (char**)MAlloc(n_assign * (I64)sizeof(char*));
         for (I64 i = 0; i < n_assign; ++i) {
             char *eq = strchr(argv[i], '=');
             *eq = '\0';
             const char *old = ShellGetEnv(argv[i]);
-            had_val[i] = old != NULL;
-            snprintf(saved_vals[i], sizeof(saved_vals[i]), "%s", old ? old : "");
+            saved_vals[i] = old ? HolyCStrDup(old) : NULL;
             ShellSetEnv(argv[i], eq + 1);
         }
     }
@@ -4942,61 +5302,41 @@ I64 ShellExecutePipeline(char *cmdline) {
     I64 cmd_argc = argc - n_assign;
     if (cmd_argc < 0) cmd_argc = 0;
 
-    I64 res = 0;
+    I64 res = argc == 0 ? g_last_exit_code : 0;
     if (cmd_argc > 0) {
         const char *alias_val = ShellGetAlias(cmd_argv[0]);
+        CShellWords with_alias = { NULL, 0, 0 };
         if (alias_val && *alias_val) {
-            char abuf[256];
-            strncpy(abuf, alias_val, sizeof(abuf) - 1);
-            char *asave = NULL;
-            char *at = strtok_r(abuf, " \t", &asave);
-            char *new_argv[MAX_ARGS];
-            I64 new_argc = 0;
-            while (at && new_argc < MAX_ARGS - 1) {
-                new_argv[new_argc++] = at;
-                at = strtok_r(NULL, " \t", &asave);
-            }
-            for (I64 a = 1; a < cmd_argc && new_argc < MAX_ARGS - 1; ++a) {
-                new_argv[new_argc++] = cmd_argv[a];
-            }
-            new_argv[new_argc] = NULL;
-
-            if (is_bg) {
-                I64 child_pid = TaskSpawn((const U8*)new_argv[0], NULL, NULL, t ? t->pid : 0);
-                if (child_pid > 0) {
-                    I64 jid = JobAdd(child_pid, cmdline);
-                    ShellPrintOut("[%lld] %lld\n", (long long)jid, (long long)child_pid);
-                    res = ShellExecuteCommand(new_argc, new_argv);
-                    CJob *jb = JobGet(jid);
-                    if (jb) jb->status = JOB_DONE;
-                }
-            } else {
-                res = ShellExecuteCommand(new_argc, new_argv);
-            }
-        } else {
-            if (is_bg) {
-                I64 child_pid = TaskSpawn((const U8*)cmd_argv[0], NULL, NULL, t ? t->pid : 0);
-                if (child_pid > 0) {
-                    I64 jid = JobAdd(child_pid, cmdline);
-                    ShellPrintOut("[%lld] %lld\n", (long long)jid, (long long)child_pid);
-                    res = ShellExecuteCommand(cmd_argc, cmd_argv);
-                    CJob *jb = JobGet(jid);
-                    if (jb) jb->status = JOB_DONE;
-                }
-            } else {
-                res = ShellExecuteCommand(cmd_argc, cmd_argv);
-            }
+            char *alias_text = HolyCStrDup(alias_val);
+            with_alias = ShellSplitWords(alias_text);
+            Free(alias_text);
+            for (I64 i = 1; i < cmd_argc; ++i) ShellAddWord(&with_alias, cmd_argv[i]);
+            cmd_argv = with_alias.v;
+            cmd_argc = with_alias.n;
         }
+        if (g_expand_failed) {
+            g_expand_failed = FALSE;
+            g_last_exit_code = res = 1;
+        } else if (is_bg) {
+            ShellRunJob(cmdline, cmd_argc, cmd_argv);
+        } else {
+            res = ShellExecuteCommand(cmd_argc, cmd_argv);
+        }
+        ShellFreeWords(&with_alias);
+        if (g_interrupted) g_last_exit_code = res = 130;
     }
     if (res_assign >= 0) res = res_assign;
 
     /* Undo assignments that applied to this command only */
-    if (n_assign > 0 && cmd_argc > 0) {
+    if (saved_vals) {
         for (I64 i = n_assign - 1; i >= 0; --i) {
-            if (had_val[i]) ShellSetEnv(argv[i], saved_vals[i]);
+            if (saved_vals[i]) ShellSetEnv(argv[i], saved_vals[i]);
             else ShellUnsetEnv(argv[i]);
+            Free(saved_vals[i]);
         }
+        Free(saved_vals);
     }
+    ShellFreeWords(&words);
 
     /* Restore the console stream and stdout if redirected */
     g_print_hook = saved_hook;
@@ -5187,16 +5527,19 @@ I64 ShellRunLogicalLine(char *line) {
         }
         if (hist_cmd) {
             ShellPrintOut("%s\n", hist_cmd);
-            char hline[512];
-            strncpy(hline, hist_cmd, sizeof(hline) - 1);
-            return ShellRunLogicalLine(hline);
+            char *hline = HolyCStrDup(hist_cmd);
+            I64 r = hline[0] == '!' ? 1 : ShellExecuteCommandLine(hline);
+            Free(hline);
+            return r;
         } else {
-            ShellPrintOut("holysh: event not found: %s\n", line);
+            Print("holysh: event not found: %s\n", line);
+            g_last_exit_code = 1;
             return 1;
         }
     }
 
-    if (g_subst_depth == 0 && g_compound_depth == 0) TermAddHistory(line);
+    /* At the prompt the line editor has added the whole line already */
+    if (!g_raw_mode_active && g_subst_depth == 0 && g_compound_depth == 0) TermAddHistory(line);
 
     /* Scripting: case <word> in <pattern>[|<pattern>]) <cmds> ;; ... esac */
     if (strncmp(line, "case ", 5) == 0) {
@@ -5209,10 +5552,10 @@ I64 ShellRunLogicalLine(char *line) {
         }
         char word_raw[256];
         if (!ShellCopyPart(word_raw, sizeof(word_raw), line + 5, p_in)) return ShellBlockTooLong(sizeof(word_raw));
-        char word[1024];
-        ShellExpandString(word_raw, word, sizeof(word));
         char arms[2048];
         if (!ShellCopyPart(arms, sizeof(arms), p_in + 4, p_esac)) return ShellBlockTooLong(sizeof(arms));
+        g_expand_failed = FALSE;
+        char *word = ShellExpandWord(word_raw);
 
         char *a = arms;
         while (*a) {
@@ -5222,6 +5565,7 @@ I64 ShellRunLogicalLine(char *line) {
             char *close = ShellFindUnquoted(a, ")");
             if (!close) {
                 Print("holysh: syntax error: case pattern without ')'\n");
+                Free(word);
                 g_last_exit_code = 2;
                 return 2;
             }
@@ -5256,13 +5600,17 @@ I64 ShellRunLogicalLine(char *line) {
                 char *bar = ShellFindUnquoted(pat, "|");
                 if (bar) *bar = '\0';
                 char pat_raw[256];
-                if (!ShellCopyPart(pat_raw, sizeof(pat_raw), pat, pat + strlen(pat))) return ShellBlockTooLong(sizeof(pat_raw));
-                char pat_exp[1024];
-                ShellExpandString(pat_raw, pat_exp, sizeof(pat_exp));
+                if (!ShellCopyPart(pat_raw, sizeof(pat_raw), pat, pat + strlen(pat))) {
+                    Free(word);
+                    return ShellBlockTooLong(sizeof(pat_raw));
+                }
+                char *pat_exp = ShellExpandPattern(pat_raw);
                 if (ShellGlobMatch(pat_exp, word)) matched = TRUE;
+                Free(pat_exp);
                 pat = bar ? bar + 1 : NULL;
             }
             if (matched) {
+                Free(word);
                 char cmds[1024];
                 if (!ShellCopyPart(cmds, sizeof(cmds), body, body + strlen(body))) return ShellBlockTooLong(sizeof(cmds));
                 if (cmds[0] == '\0') {
@@ -5273,6 +5621,7 @@ I64 ShellRunLogicalLine(char *line) {
             }
             a = next;
         }
+        Free(word);
         g_last_exit_code = 0; /* no pattern matched */
         return 0;
     }
@@ -5287,8 +5636,6 @@ I64 ShellRunLogicalLine(char *line) {
             if (!ShellCopyPart(var_name, sizeof(var_name), line + 4, p_in)) return ShellBlockTooLong(sizeof(var_name));
             char items_raw[1024];
             if (!ShellCopyPart(items_raw, sizeof(items_raw), p_in + 4, p_do)) return ShellBlockTooLong(sizeof(items_raw));
-            char items_str[1024];
-            ShellExpandString(items_raw, items_str, sizeof(items_str));
             char body[1024];
             if (!ShellCopyPart(body, sizeof(body), p_do + 2, p_done)) return ShellBlockTooLong(sizeof(body));
             if (var_name[0] == '\0' || body[0] == '\0') {
@@ -5297,21 +5644,28 @@ I64 ShellRunLogicalLine(char *line) {
                 return 2;
             }
 
+            g_expand_failed = FALSE;
+            CShellWords items = ShellSplitWords(items_raw);
+            if (g_expand_failed) {
+                g_expand_failed = FALSE;
+                ShellFreeWords(&items);
+                g_last_exit_code = 1;
+                return 1;
+            }
             I64 last_res = 0;
-            char *saveptr = NULL;
-            char *item = strtok_r(items_str, " \t\r\n", &saveptr);
             g_loop_depth++;
-            while (item) {
-                ShellSetEnv(var_name, item);
+            for (I64 i = 0; i < items.n; ++i) {
+                ShellSetEnv(var_name, items.v[i]);
                 char body_copy[1024];
                 snprintf(body_copy, sizeof(body_copy), "%s", body);
                 last_res = ShellRunBody(body_copy);
                 if (last_res == SHELL_EXIT || last_res == SHELL_RETURN) break;
                 if (last_res == SHELL_BREAK) { last_res = 0; break; }
                 if (last_res == SHELL_CONTINUE) last_res = 0;
-                item = strtok_r(NULL, " \t\r\n", &saveptr);
+                if (g_interrupted) break;
             }
             g_loop_depth--;
+            ShellFreeWords(&items);
             if (last_res == SHELL_EXIT || last_res == SHELL_RETURN) return last_res;
             g_last_exit_code = last_res;
             return last_res;
@@ -5391,6 +5745,7 @@ I64 ShellRunLogicalLine(char *line) {
                 if (loop_iters++ >= MAX_LOOP_ITERATIONS) {
                     Print("holysh: %s: stopped after %lld iterations\n", is_until ? "until" : "while",
                           (long long)MAX_LOOP_ITERATIONS);
+                    last_res = 1;
                     break;
                 }
                 char cond_copy[1024];
@@ -5407,6 +5762,7 @@ I64 ShellRunLogicalLine(char *line) {
                 if (last_res == SHELL_EXIT || last_res == SHELL_RETURN) break;
                 if (last_res == SHELL_BREAK) { last_res = 0; break; }
                 if (last_res == SHELL_CONTINUE) last_res = 0;
+                if (g_interrupted) break;
             }
             g_loop_depth--;
             if (last_res == SHELL_EXIT || last_res == SHELL_RETURN) return last_res;
@@ -5493,17 +5849,12 @@ I64 ShellRunLogicalLine(char *line) {
  */
 I64 ShellExecuteScript(const char *path) {
     ShellInitEnv();
-    I64 fd = SysOpen((const U8*)path, O_RDONLY);
-    if (fd < 0) {
-        Print("holysh: cannot open '%s'\n", path);
-        return 1;
-    }
-    char buf[8192];
-    I64 n = SysRead(fd, (U8*)buf, sizeof(buf) - 1);
-    SysClose(fd);
-    if (n <= 0) return 0;
-    buf[n] = '\0';
-    return ShellRunScriptText(buf, path);
+    I64 len = 0;
+    char *text = ShellReadInput("holysh", path, &len);
+    if (!text) return 127;
+    ShellRunScriptText(text, path);
+    Free(text);
+    return g_last_exit_code & 0xff;
 }
 
 /* Where the lines of a here-document body come from: the rest of a script, or the terminal. */
@@ -5774,7 +6125,7 @@ static I64 ShellRunScriptText(char *buf, const char *name) {
         if (ShellOpenBlocks(composite) <= 0) {
             res = ShellExecuteCommandLine(composite);
             composite[0] = '\0';
-            if (res == SHELL_EXIT) break;
+            if (res == SHELL_EXIT || g_interrupted) break;
         }
     }
     if (overflow) {
@@ -5789,6 +6140,70 @@ static I64 ShellRunScriptText(char *buf, const char *name) {
     Free(composite);
     if (res == SHELL_EXIT) return g_last_exit_code; /* exit [n] already set the status */
     return SHELL_IS_JUMP(res) ? 0 : res;
+}
+
+/* If a for/while/until/if/case starts at `s`, the end of its closing keyword; NULL when none does or it is open. */
+static char *ShellCompoundEnd(char *s) {
+    static const struct { const char *open; const char *close; } kinds[] = {
+        { "for ", "done" }, { "while ", "done" }, { "until ", "done" }, { "if ", "fi" }, { "case ", "esac" },
+    };
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        size_t n = strlen(kinds[i].open);
+        if (strncmp(s, kinds[i].open, n) != 0) continue;
+        char *close = ShellFindKeyword(s + n - 1, kinds[i].close, s[0] == 'f' || s[0] == 'c');
+        return close ? close + strlen(kinds[i].close) : NULL;
+    }
+    return NULL;
+}
+
+/*
+ * Runs a command in which a compound command is part of a pipeline or has redirections, such as
+ *   cat f | while read l; do ...; done > out
+ * Each compound command is kept aside and replaced by the word \x01N, which ShellExecuteCommand runs, so the
+ * pipeline code sees simple commands only. Returns FALSE, doing nothing, when the text at `line` has none; else
+ * *next is where the text after the command starts and *res its result.
+ */
+static Bool ShellRunWithBlocks(char *line, char **next, I64 *res) {
+    CShellText text = { NULL, 0, 0 };
+    I64 first = g_block_count;
+    char *p = line, *from = line;
+    while (*p) {
+        while (isspace((unsigned char)*p)) p++;
+        char *end = ShellCompoundEnd(p);
+        if (end) {
+            char *q = end;
+            while (isspace((unsigned char)*q)) q++;
+            if (p == line && (!*q || *q == ';')) break; /* the usual case: it stands alone */
+            if (g_block_count >= MAX_BLOCKS) break;
+            char word[16];
+            snprintf(word, sizeof(word), "\001%lld ", (long long)g_block_count);
+            g_blocks[g_block_count++] = ShellSlice(p, end - p);
+            ShellAppendN(&text, from, p - from);
+            ShellAppend(&text, word);
+            p = from = end;
+        }
+        /* on to the next place where a command can start, but not past this command's ';' */
+        char *semi = ShellFindUnquoted(p, ";");
+        char *bar = ShellFindUnquoted(p, "|");
+        char *amp = ShellFindUnquoted(p, "&&");
+        char *op = !bar || (amp && amp < bar) ? amp : bar;
+        if (!op || (semi && semi < op)) {
+            p = semi ? semi : p + strlen(p);
+            break;
+        }
+        p = op + (op[1] == op[0] ? 2 : 1);
+    }
+    Bool found = g_block_count > first;
+    if (found) {
+        ShellAppendN(&text, from, p - from);
+        g_compound_depth++; /* keeps the rewritten text out of the history */
+        *res = ShellRunLogicalLine(text.text);
+        g_compound_depth--;
+        *next = *p == ';' ? p + 1 : p;
+        while (g_block_count > first) Free(g_blocks[--g_block_count]);
+    }
+    Free(text.text);
+    return found;
 }
 
 /*
@@ -5826,6 +6241,11 @@ I64 ShellExecuteCommandLine(char *line) {
             while (*after && isspace((unsigned char)*after)) after++;
             if (*after == ';') after++;
             curr = after;
+            continue;
+        }
+
+        if (ShellRunWithBlocks(curr, &curr, &last_res)) {
+            if (SHELL_IS_JUMP(last_res)) return last_res;
             continue;
         }
 
@@ -5877,24 +6297,70 @@ I64 ShellExecuteCommandLine(char *line) {
  */
 /* Line source over the terminal, for a here-document typed at the prompt: each line is read after a "> " prompt. */
 static char *ShellNextTerminalLine(void *ctx) {
-    static U8 more[512];
+    static U8 more[4096];
     (void)ctx;
     I64 n = TermReadLine(more, sizeof(more), (const U8*)"> ");
     if (n < 0) return NULL;
     return (char*)more;
 }
 
+#define HISTORY_PATH "/home/terry/.holysh_history"
+
+/* The history file is part of the file system, so it outlives the session when there is a disk image. */
+static U0 ShellLoadHistory() {
+    I64 fd = SysOpen((const U8*)HISTORY_PATH, O_RDONLY);
+    if (fd < 0) return;
+    I64 len = 0;
+    char *text = (char*)SysReadAll(fd, &len);
+    SysClose(fd);
+    if (!text) return;
+    for (char *line = text, *end; (end = ShellNextLine(line, text + len)) != NULL; line = end + 1) {
+        *end = '\0';
+        TermAddHistory(line);
+    }
+    Free(text);
+}
+
+static U0 ShellSaveHistory() {
+    I64 fd = SysOpen((const U8*)HISTORY_PATH, O_CREAT | O_WRONLY | O_TRUNC);
+    if (fd < 0) return; /* another user's session: the file is terry's */
+    for (I64 i = 0; i < TermGetHistoryCount(); ++i) {
+        const char *entry = (const char*)TermGetHistoryEntry(i);
+        if (SysWriteAll(fd, (const U8*)entry, (I64)strlen(entry)) < 0 || SysWriteAll(fd, (const U8*)"\n", 1) < 0) break;
+    }
+    SysClose(fd);
+}
+
+/* Runs the cron jobs that are due; the shell calls this before each prompt, as nothing can run beside a command. */
+static U0 ShellRunCron() {
+    for (I64 i = 0; i < MAX_CRON_JOBS; ++i) {
+        CCronEntry *c = &g_cron_entries[i];
+        I64 now = KernelGetUptimeSec();
+        if (!c->active || now - c->last_run_sec < c->interval_sec) continue;
+        c->last_run_sec = now;
+        I64 status = g_last_exit_code;
+        char *cmd = HolyCStrDup(c->cmd);
+        g_compound_depth++; /* keeps it out of the history */
+        ShellExecuteCommandLine(cmd);
+        g_compound_depth--;
+        Free(cmd);
+        g_last_exit_code = status;
+    }
+}
+
 U0 ShellRun() {
     ShellInitEnv();
-    U8 line[512];
+    ShellLoadHistory();
+    static U8 line[HISTORY_LINE_LEN];
     CTask *t = TaskGetCurrent();
 
     while (1) {
         TaskYield();
 
         /* Format Prompt */
-        U8 prompt[128];
-        const char *user = (t && t->uid == 0) ? "root" : "terry";
+        ShellRunCron();
+        U8 prompt[MAX_PATH_LEN + 128];
+        const char *user = ShellUserName();
         const char *prompt_char = (t && t->uid == 0) ? "#" : "$";
         const char *cwd = t ? (const char*)t->cwd : "/";
 
@@ -5914,6 +6380,7 @@ U0 ShellRun() {
         }
         if (n == 0) continue;
 
+        TermCommandMode(TRUE);
         I64 r;
         if (ShellFindHeredoc((char*)line)) {
             ShellLineSource src = { ShellNextTerminalLine, NULL };
@@ -5924,10 +6391,15 @@ U0 ShellRun() {
         } else {
             r = ShellExecuteCommandLine((char*)line);
         }
+        if (g_interrupted) {
+            g_interrupted = 0;
+            Print("\n");
+        }
         if (r == SHELL_EXIT) {
-            return;
+            break;
         }
     }
+    ShellSaveHistory();
 }
 
 #endif /* SHELL_HC */

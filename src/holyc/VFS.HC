@@ -1,6 +1,9 @@
 /*
  * HolyC Unix Kernel - Virtual File System (VFS.HC)
  * Inode table, hierarchical path resolution, device nodes, pipes, and file operations.
+ *
+ * Every function that can fail returns a negative K_E* number. The VFS* functions trust their caller; the Sys*
+ * functions in Syscall.HC check the calling task's permissions first.
  */
 
 #ifndef VFS_HC
@@ -11,14 +14,18 @@
 
 class CVFSInode {
     I64 inode_num;
-    U8 name[64];
+    Bool in_use;
+    U8 name[VFS_NAME_MAX + 1];
     I64 type;             /* VFS_REGULAR, VFS_DIRECTORY, VFS_CHARDEV, VFS_PIPE, VFS_PROC, VFS_SYMLINK */
     I64 size;
     I64 capacity;
-    U8 *data;
+    U8 *data;             /* a regular file's bytes, or a symbolic link's target */
     I64 parent_inode;
-    I64 children[MAX_CHILDREN];
+    I64 *children;
     I64 num_children;
+    I64 children_cap;
+    I64 open_count;       /* open file descriptions that refer to this inode */
+    Bool unlinked;        /* removed from its directory; freed when the last description closes */
     DeviceReadFn read_fn;
     DeviceWriteFn write_fn;
     I64 permissions;
@@ -27,7 +34,6 @@ class CVFSInode {
     I64 atime;
     I64 mtime;
     I64 ctime;
-    U8 symlink_target[MAX_PATH_LEN];
 };
 
 class CFileDesc {
@@ -41,214 +47,284 @@ class CFileDesc {
 };
 
 static CVFSInode g_inodes[MAX_INODES];
-static I64 g_inode_count = 0;
+static I64 g_inode_count = 0;   /* slots used so far; freed ones below it are taken again */
+static I64 g_inodes_used = 0;
+static I64 g_vfs_bytes = 0;     /* bytes of file data held */
 
 static CFileDesc g_open_files[MAX_OPEN_FILES];
 
-I64 VFSAllocInode(const U8 *name, I64 type, I64 parent_num) {
-    if (g_inode_count >= MAX_INODES) {
-        return -1;
+/*
+ * Whose search permission (x on directories) path lookups check. 0 is the kernel itself or root: no check.
+ * The Sys* functions set it to the calling task's user for the length of one call.
+ */
+static I64 g_walk_uid = 0;
+static I64 g_walk_gid = 0;
+
+/* The rwx bits (0-7) that user uid/gid has on an inode. */
+I64 VFSAccessBits(CVFSInode *node, I64 uid, I64 gid) {
+    if (uid == 0) return 7;
+    if (uid == node->uid) return (node->permissions >> 6) & 7;
+    if (gid == node->gid) return (node->permissions >> 3) & 7;
+    return node->permissions & 7;
+}
+
+CVFSInode *VFSGetInode(I64 inum) {
+    if (inum < 0 || inum >= g_inode_count || !g_inodes[inum].in_use) return NULL;
+    return &g_inodes[inum];
+}
+
+/* Adds inode inum to the entries of directory parent. */
+static U0 VFSAttach(CVFSInode *parent, I64 inum) {
+    if (parent->num_children == parent->children_cap) {
+        I64 cap = parent->children_cap ? parent->children_cap * 2 : 8;
+        I64 *grown = (I64*)MAlloc(cap * (I64)sizeof(I64));
+        MemCpy(grown, parent->children, parent->num_children * (I64)sizeof(I64));
+        Free(parent->children);
+        parent->children = grown;
+        parent->children_cap = cap;
     }
-    I64 inum = g_inode_count++;
+    parent->children[parent->num_children++] = inum;
+    parent->mtime = GetTimestampMs() / 1000;
+}
+
+I64 VFSAllocInode(const U8 *name, I64 type, I64 parent_num) {
+    if (!name || name[0] == '\0') return -K_EINVAL;
+    if (StrLen(name) > VFS_NAME_MAX) return -K_ENAMETOOLONG;
+    CVFSInode *parent = NULL;
+    if (g_inode_count > 0) { /* everything but the root lives in a directory */
+        parent = VFSGetInode(parent_num);
+        if (!parent) return -K_ENOENT;
+        if (parent->type != VFS_DIRECTORY) return -K_ENOTDIR;
+    }
+
+    I64 inum = -1;
+    if (g_inodes_used < g_inode_count) {
+        for (I64 i = 1; i < g_inode_count; ++i) {
+            if (!g_inodes[i].in_use) { inum = i; break; }
+        }
+    }
+    if (inum < 0) {
+        if (g_inode_count >= MAX_INODES) return -K_ENOSPC;
+        inum = g_inode_count++;
+    }
+
     CVFSInode *node = &g_inodes[inum];
     MemSet(node, 0, sizeof(CVFSInode));
     node->inode_num = inum;
-    StrNCpy(node->name, name, 63);
+    node->in_use = TRUE;
+    StrNCpy(node->name, name, VFS_NAME_MAX);
     node->type = type;
-    node->parent_inode = parent_num;
+    node->parent_inode = parent ? parent_num : 0;
     node->permissions = (type == VFS_DIRECTORY) ? 0755 : 0644;
-    node->uid = 0;
-    node->gid = 0;
     I64 now_sec = GetTimestampMs() / 1000;
     node->atime = now_sec;
     node->mtime = now_sec;
     node->ctime = now_sec;
-    node->symlink_target[0] = '\0';
-    node->size = 0;
-    node->capacity = 0;
-    node->data = NULL;
-    node->num_children = 0;
-    node->read_fn = NULL;
-    node->write_fn = NULL;
+    g_inodes_used++;
 
-    if (parent_num >= 0 && parent_num < g_inode_count) {
-        CVFSInode *parent = &g_inodes[parent_num];
-        if (parent->num_children < MAX_CHILDREN) {
-            parent->children[parent->num_children++] = inum;
-        }
-    }
+    if (parent) VFSAttach(parent, inum);
     return inum;
 }
 
-CVFSInode *VFSGetInode(I64 inum) {
-    if (inum < 0 || inum >= g_inode_count) return NULL;
-    return &g_inodes[inum];
+static U0 VFSFreeInode(CVFSInode *node) {
+    g_vfs_bytes -= node->size;
+    Free(node->data);
+    Free(node->children);
+    MemSet(node, 0, sizeof(CVFSInode)); /* in_use becomes FALSE */
+    g_inodes_used--;
+}
+
+/* Takes an inode out of its directory; the inode itself stays. */
+static U0 VFSDetach(CVFSInode *node) {
+    CVFSInode *parent = VFSGetInode(node->parent_inode);
+    if (!parent) return;
+    for (I64 i = 0; i < parent->num_children; ++i) {
+        if (parent->children[i] != node->inode_num) continue;
+        for (I64 j = i; j + 1 < parent->num_children; ++j) parent->children[j] = parent->children[j + 1];
+        parent->num_children--;
+        parent->mtime = GetTimestampMs() / 1000;
+        return;
+    }
+}
+
+/* Removes an inode from its directory and frees it, at once or when its last open description closes. */
+static U0 VFSRemoveNode(CVFSInode *node) {
+    VFSDetach(node);
+    if (node->open_count > 0) node->unlinked = TRUE;
+    else VFSFreeInode(node);
+}
+
+/* Sets the length of an inode's data; new bytes are zero. Nothing changes on failure. */
+static I64 VFSResize(CVFSInode *node, I64 size) {
+    if (size < 0) return -K_EINVAL;
+    if (size > VFS_MAX_BYTES) return -K_EFBIG;
+    if (size - node->size > VFS_MAX_BYTES - g_vfs_bytes) return -K_ENOSPC;
+    if (size + 1 > node->capacity) {
+        I64 cap = node->size == 0 ? size + 1 : Min(size + size / 2, VFS_MAX_BYTES) + 1;
+        U8 *grown = (U8*)MAlloc(cap);
+        MemCpy(grown, node->data, node->size);
+        Free(node->data);
+        node->data = grown;
+        node->capacity = cap;
+    }
+    if (size > node->size) MemSet(node->data + node->size, 0, size - node->size);
+    node->data[size] = '\0';
+    g_vfs_bytes += size - node->size;
+    node->size = size;
+    return 0;
 }
 
 I64 VFSFindChild(CVFSInode *parent, const U8 *name) {
-    if (!parent || parent->type != VFS_DIRECTORY) return -1;
+    if (!parent || parent->type != VFS_DIRECTORY) return -K_ENOTDIR;
     if (StrCmp(name, ".") == 0) return parent->inode_num;
     if (StrCmp(name, "..") == 0) return parent->parent_inode;
 
     for (I64 i = 0; i < parent->num_children; ++i) {
-        I64 cinum = parent->children[i];
-        if (cinum >= 0 && cinum < g_inode_count) {
-            if (StrCmp(g_inodes[cinum].name, name) == 0) {
-                return cinum;
-            }
-        }
+        CVFSInode *child = VFSGetInode(parent->children[i]);
+        if (child && StrCmp(child->name, name) == 0) return child->inode_num;
     }
-    return -1;
+    return -K_ENOENT;
+}
+
+/*
+ * Walks `path` from directory `start` (or from the root when it begins with '/'). Symbolic links on the way are
+ * followed, relative ones from the directory that holds them; the last component's only when follow_last is set.
+ */
+static I64 VFSWalk(const U8 *path, I64 start, Bool follow_last) {
+    if (!path || path[0] == '\0') return -K_ENOENT;
+    if (StrLen(path) >= MAX_PATH_LEN) return -K_ENAMETOOLONG;
+
+    U8 rest[MAX_PATH_LEN];
+    StrNCpy(rest, path, MAX_PATH_LEN - 1);
+    I64 curr = (rest[0] == '/') ? 0 : start;
+    I64 links = 0;
+    U8 *p = rest;
+    while (1) {
+        Bool had_slash = (*p == '/');
+        while (*p == '/') p++;
+        CVFSInode *dir = VFSGetInode(curr);
+        if (!dir) return -K_ENOENT;
+        if (!*p) return (had_slash && dir->type != VFS_DIRECTORY) ? -K_ENOTDIR : curr;
+        if (dir->type != VFS_DIRECTORY) return -K_ENOTDIR;
+        if (!(VFSAccessBits(dir, g_walk_uid, g_walk_gid) & 1)) return -K_EACCES;
+
+        U8 name[VFS_NAME_MAX + 1];
+        I64 n = 0;
+        while (*p && *p != '/') {
+            if (n >= VFS_NAME_MAX) return -K_ENAMETOOLONG;
+            name[n++] = *p++;
+        }
+        name[n] = '\0';
+
+        I64 next = VFSFindChild(dir, name);
+        if (next < 0) return next;
+        CVFSInode *node = VFSGetInode(next);
+        if (node && node->type == VFS_SYMLINK && (*p || follow_last)) {
+            if (++links > VFS_MAX_LINKS) return -K_ELOOP;
+            U8 joined[MAX_PATH_LEN];
+            I64 w = snprintf((char*)joined, sizeof(joined), "%s%s", (const char*)node->data, (const char*)p);
+            if (w >= MAX_PATH_LEN) return -K_ENAMETOOLONG;
+            MemCpy(rest, joined, w + 1);
+            p = rest;
+            if (*p == '/') curr = 0;
+            continue;
+        }
+        curr = next;
+    }
+}
+
+/* The directory that relative paths start from. */
+static I64 VFSStartDir(const U8 *path, const U8 *cwd) {
+    if (!path || path[0] == '/' || !cwd || cwd[0] != '/') return 0;
+    return VFSWalk(cwd, 0, TRUE);
 }
 
 I64 VFSResolvePathEx(const U8 *path, const U8 *cwd, Bool follow_symlink) {
-    if (!path || path[0] == '\0') return -1;
-
-    I64 curr_inum = 0; /* root inode is 0 */
-    U8 full_path[MAX_PATH_LEN];
-
-    if (path[0] == '/') {
-        StrNCpy(full_path, path, MAX_PATH_LEN - 1);
-    } else {
-        if (!cwd || cwd[0] == '\0' || cwd[0] != '/') {
-            cwd = "/";
-        }
-        if (StrCmp(cwd, "/") == 0) {
-            snprintf((char*)full_path, MAX_PATH_LEN, "/%s", (const char*)path);
-        } else {
-            snprintf((char*)full_path, MAX_PATH_LEN, "%s/%s", (const char*)cwd, (const char*)path);
-        }
-    }
-
-    /* Tokenize path components */
-    U8 token_buf[MAX_PATH_LEN];
-    StrNCpy(token_buf, full_path, MAX_PATH_LEN - 1);
-
-    char *saveptr = NULL;
-    char *part = strtok_r((char*)token_buf, "/", &saveptr);
-    while (part != NULL) {
-        if (strlen(part) > 0) {
-            CVFSInode *curr_node = VFSGetInode(curr_inum);
-            if (!curr_node) return -1;
-            I64 next_inum = VFSFindChild(curr_node, (const U8*)part);
-            if (next_inum < 0) {
-                return -1; /* Not found */
-            }
-
-            char *next_part = strtok_r(NULL, "/", &saveptr);
-            CVFSInode *next_node = VFSGetInode(next_inum);
-            if (next_node && next_node->type == VFS_SYMLINK) {
-                if (next_part != NULL || follow_symlink) {
-                    I64 resolved_link = VFSResolvePathEx((const U8*)next_node->symlink_target, "/", TRUE);
-                    if (resolved_link < 0) return -1;
-                    curr_inum = resolved_link;
-                    part = next_part;
-                    continue;
-                }
-            }
-
-            curr_inum = next_inum;
-            part = next_part;
-        } else {
-            part = strtok_r(NULL, "/", &saveptr);
-        }
-    }
-    return curr_inum;
+    I64 start = VFSStartDir(path, cwd);
+    if (start < 0) return start;
+    return VFSWalk(path, start, follow_symlink);
 }
 
 I64 VFSResolvePath(const U8 *path, const U8 *cwd) {
     return VFSResolvePathEx(path, cwd, TRUE);
 }
 
-I64 VFSMkdir(const U8 *path, const U8 *cwd) {
-    if (!path || path[0] == '\0') return -1;
+/* The directory a new entry `path` would go into; its last component is copied to name (VFS_NAME_MAX + 1 bytes). */
+I64 VFSResolveParent(const U8 *path, const U8 *cwd, U8 *name) {
+    if (!path || path[0] == '\0') return -K_ENOENT;
+    I64 len = StrLen(path);
+    if (len >= MAX_PATH_LEN) return -K_ENAMETOOLONG;
+    U8 dir[MAX_PATH_LEN];
+    StrNCpy(dir, path, MAX_PATH_LEN - 1);
+    while (len > 1 && dir[len - 1] == '/') dir[--len] = '\0';
+    I64 base = len;
+    while (base > 0 && dir[base - 1] != '/') base--;
+    if (len - base > VFS_NAME_MAX) return -K_ENAMETOOLONG;
+    StrNCpy(name, dir + base, VFS_NAME_MAX);
+    if (name[0] == '\0' || StrCmp(name, ".") == 0 || StrCmp(name, "..") == 0) return -K_EINVAL;
+    dir[base] = '\0'; /* keeps the '/', so a parent that is a file is reported as such */
 
-    /* Check if directory already exists */
-    if (VFSResolvePath(path, cwd) >= 0) {
-        return -1; /* EEXIST */
-    }
-
-    U8 full_path[MAX_PATH_LEN];
-    if (path[0] == '/') {
-        StrNCpy(full_path, path, MAX_PATH_LEN - 1);
-    } else {
-        if (!cwd || cwd[0] == '\0') cwd = "/";
-        if (StrCmp(cwd, "/") == 0) {
-            snprintf((char*)full_path, MAX_PATH_LEN, "/%s", (const char*)path);
-        } else {
-            snprintf((char*)full_path, MAX_PATH_LEN, "%s/%s", (const char*)cwd, (const char*)path);
-        }
-    }
-
-    /* Find last '/' to separate dirname and basename */
-    char *last_slash = strrchr((char*)full_path, '/');
-    if (!last_slash) return -1;
-
-    *last_slash = '\0';
-    const char *parent_path = (full_path[0] == '\0') ? "/" : (char*)full_path;
-    const char *dir_name = last_slash + 1;
-
-    if (strlen(dir_name) == 0) return -1;
-
-    I64 parent_inum = VFSResolvePath((const U8*)parent_path, "/");
-    if (parent_inum < 0) return -1;
-
-    CVFSInode *parent = VFSGetInode(parent_inum);
-    if (!parent || parent->type != VFS_DIRECTORY) return -1;
-
-    return VFSAllocInode((const U8*)dir_name, VFS_DIRECTORY, parent_inum);
+    I64 parent = VFSStartDir(path, cwd);
+    if (parent >= 0 && dir[0]) parent = VFSWalk(dir, parent, TRUE);
+    if (parent < 0) return parent;
+    CVFSInode *node = VFSGetInode(parent);
+    if (!node) return -K_ENOENT;
+    return node->type == VFS_DIRECTORY ? parent : -K_ENOTDIR;
 }
 
+/* Writes an inode's absolute path to out. */
+I64 VFSPathOf(I64 inum, U8 *out, I64 cap) {
+    U8 path[MAX_PATH_LEN];
+    I64 at = MAX_PATH_LEN - 1;
+    path[at] = '\0';
+    for (CVFSInode *n = VFSGetInode(inum); n && n->inode_num != 0; n = VFSGetInode(n->parent_inode)) {
+        I64 len = StrLen(n->name);
+        if (len + 1 > at) return -K_ENAMETOOLONG;
+        at -= len;
+        MemCpy(path + at, n->name, len);
+        path[--at] = '/';
+    }
+    if (path[at] == '\0') path[--at] = '/';
+    if (MAX_PATH_LEN - at > cap) return -K_ENAMETOOLONG;
+    MemCpy(out, path + at, MAX_PATH_LEN - at);
+    return 0;
+}
+
+/* Adds an entry of `type` at path, which must not exist yet. Returns its inode number. */
+static I64 VFSCreateNode(const U8 *path, const U8 *cwd, I64 type) {
+    if (VFSResolvePathEx(path, cwd, FALSE) >= 0) return -K_EEXIST;
+    U8 name[VFS_NAME_MAX + 1];
+    I64 parent = VFSResolveParent(path, cwd, name);
+    if (parent < 0) return parent;
+    return VFSAllocInode(name, type, parent);
+}
+
+I64 VFSMkdir(const U8 *path, const U8 *cwd) {
+    return VFSCreateNode(path, cwd, VFS_DIRECTORY);
+}
+
+/* Creates a regular file, or replaces the contents of an existing one. Returns its inode number. */
 I64 VFSCreateFile(const U8 *path, const U8 *cwd, const U8 *content, I64 len) {
-    U8 full_path[MAX_PATH_LEN];
-    if (path[0] == '/') {
-        StrNCpy(full_path, path, MAX_PATH_LEN - 1);
-    } else {
-        if (!cwd || cwd[0] == '\0') cwd = "/";
-        if (StrCmp(cwd, "/") == 0) {
-            snprintf((char*)full_path, MAX_PATH_LEN, "/%s", (const char*)path);
-        } else {
-            snprintf((char*)full_path, MAX_PATH_LEN, "%s/%s", (const char*)cwd, (const char*)path);
-        }
+    if (!path || len < 0) return -K_EINVAL;
+    I64 inum = VFSResolvePath(path, cwd);
+    Bool created = FALSE;
+    if (inum == -K_ENOENT) {
+        if (path[0] && path[StrLen(path) - 1] == '/') return -K_EISDIR;
+        inum = VFSCreateNode(path, cwd, VFS_REGULAR);
+        if (inum == -K_EEXIST) return -K_ENOENT; /* a symbolic link to nothing */
+        created = TRUE;
     }
-
-    I64 existing_inum = VFSResolvePath(full_path, "/");
-    if (existing_inum >= 0) {
-        CVFSInode *inode = VFSGetInode(existing_inum);
-        if (inode->type != VFS_REGULAR) return -1;
-        if (inode->data) Free(inode->data);
-        inode->size = len;
-        inode->capacity = len + 1;
-        inode->data = (U8*)MAlloc(inode->capacity);
-        if (content && len > 0) {
-            MemCpy(inode->data, content, len);
-        }
-        inode->data[len] = '\0';
-        inode->mtime = GetTimestampMs() / 1000;
-        return existing_inum;
+    if (inum < 0) return inum;
+    CVFSInode *node = VFSGetInode(inum);
+    if (node->type == VFS_DIRECTORY) return -K_EISDIR;
+    if (node->type != VFS_REGULAR) return -K_EINVAL;
+    I64 err = VFSResize(node, len);
+    if (err < 0) {
+        if (created) VFSRemoveNode(node);
+        return err;
     }
-
-    char *last_slash = strrchr((char*)full_path, '/');
-    if (!last_slash) return -1;
-
-    *last_slash = '\0';
-    const char *parent_path = (full_path[0] == '\0') ? "/" : (char*)full_path;
-    const char *file_name = last_slash + 1;
-
-    I64 parent_inum = VFSResolvePath((const U8*)parent_path, "/");
-    if (parent_inum < 0) return -1;
-
-    I64 inum = VFSAllocInode((const U8*)file_name, VFS_REGULAR, parent_inum);
-    if (inum < 0) return -1;
-
-    CVFSInode *inode = VFSGetInode(inum);
-    inode->size = len;
-    inode->capacity = (len > 0) ? (len + 1) : 64;
-    inode->data = (U8*)MAlloc(inode->capacity);
-    if (content && len > 0) {
-        MemCpy(inode->data, content, len);
-    }
-    inode->data[len] = '\0';
+    if (content) MemCpy(node->data, content, len);
+    node->mtime = GetTimestampMs() / 1000;
     return inum;
 }
 
@@ -260,74 +336,75 @@ I64 VFSAllocFileDesc() {
             return i;
         }
     }
-    return -1;
+    return -K_ENFILE;
 }
 
 I64 VFSOpen(const U8 *path, const U8 *cwd, I64 flags) {
+    I64 access = flags & 3;
+    if (access == 3) return -K_EINVAL;
+    I64 fd = VFSAllocFileDesc(); /* first, so a full table does not leave a new empty file behind */
+    if (fd < 0) return fd;
+    CFileDesc *desc = &g_open_files[fd];
+    desc->ref_count = 0;
+
     I64 inum = VFSResolvePath(path, cwd);
     if (inum >= 0) {
-        if ((flags & O_CREAT) && (flags & O_EXCL)) {
-            return -K_EEXIST;
-        }
+        if ((flags & O_CREAT) && (flags & O_EXCL)) return -K_EEXIST;
     } else {
-        if (flags & O_CREAT) {
-            inum = VFSCreateFile(path, cwd, NULL, 0);
-            if (inum < 0) return -K_ENFILE;
-        } else {
-            return -K_ENOENT;
-        }
+        if (inum != -K_ENOENT || !(flags & O_CREAT)) return inum;
+        inum = VFSCreateFile(path, cwd, NULL, 0);
+        if (inum < 0) return inum;
     }
 
     CVFSInode *inode = VFSGetInode(inum);
     if (!inode) return -K_ENOENT;
-
-    if ((flags & O_TRUNC) && inode->type == VFS_REGULAR) {
-        if (inode->data) Free(inode->data);
-        inode->size = 0;
-        inode->capacity = 64;
-        inode->data = (U8*)MAlloc(inode->capacity);
-        inode->data[0] = '\0';
+    if (inode->type == VFS_DIRECTORY && access != O_RDONLY) return -K_EISDIR;
+    if ((flags & O_TRUNC) && access != O_RDONLY && inode->type == VFS_REGULAR) {
+        VFSResize(inode, 0);
+        inode->mtime = GetTimestampMs() / 1000;
     }
 
-    I64 fd = VFSAllocFileDesc();
-    if (fd < 0) return -K_ENFILE;
-
-    g_open_files[fd].inode_num = inum;
-    g_open_files[fd].flags = flags;
-    g_open_files[fd].offset = (flags & O_APPEND) ? inode->size : 0;
-    g_open_files[fd].is_pipe = FALSE;
-    g_open_files[fd].pipe_rb = NULL;
+    desc->ref_count = 1;
+    desc->inode_num = inum;
+    desc->flags = flags;
+    desc->offset = (flags & O_APPEND) ? inode->size : 0;
+    inode->open_count++;
     return fd;
 }
 
 U0 VFSClose(I64 fd) {
     if (fd < 0 || fd >= MAX_OPEN_FILES) return;
-    if (g_open_files[fd].ref_count > 0) {
-        g_open_files[fd].ref_count--;
-        if (g_open_files[fd].ref_count == 0) {
-            if (g_open_files[fd].is_pipe && g_open_files[fd].pipe_rb) {
-                g_open_files[fd].pipe_rb->ref_count--;
-                if (g_open_files[fd].pipe_rb->ref_count <= 0) {
-                    RingBufFree(g_open_files[fd].pipe_rb);
-                }
-                g_open_files[fd].pipe_rb = NULL;
-            }
-        }
+    CFileDesc *desc = &g_open_files[fd];
+    if (desc->ref_count <= 0 || --desc->ref_count > 0) return;
+    if (desc->is_pipe) {
+        if (desc->pipe_rb && --desc->pipe_rb->ref_count <= 0) RingBufFree(desc->pipe_rb);
+        desc->pipe_rb = NULL;
+        return;
     }
+    CVFSInode *inode = VFSGetInode(desc->inode_num);
+    if (inode && --inode->open_count <= 0 && inode->unlinked) VFSFreeInode(inode);
 }
 
-I64 VFSRead(I64 fd, U8 *buf, I64 count) {
-    if (fd < 0 || fd >= MAX_OPEN_FILES || !buf || count <= 0) return -1;
-    CFileDesc *desc = &g_open_files[fd];
-    if (desc->ref_count <= 0) return -1;
+static CFileDesc *VFSGetDesc(I64 fd) {
+    if (fd < 0 || fd >= MAX_OPEN_FILES || g_open_files[fd].ref_count <= 0) return NULL;
+    return &g_open_files[fd];
+}
 
-    if (desc->is_pipe) {
-        if (!desc->pipe_rb) return 0;
-        return RingBufRead(desc->pipe_rb, buf, count);
-    }
+/*
+ * Reads up to count bytes; 0 is the end of the file. An empty pipe also gives 0, even while its write end is
+ * open: tasks run one after the other, so nobody could fill it while the reader waited.
+ */
+I64 VFSRead(I64 fd, U8 *buf, I64 count) {
+    CFileDesc *desc = VFSGetDesc(fd);
+    if (!desc || (desc->flags & 3) == O_WRONLY) return -K_EBADF;
+    if (count < 0) return -K_EINVAL;
+    if (count == 0) return 0;
+    if (!buf) return -K_EFAULT;
+
+    if (desc->is_pipe) return RingBufRead(desc->pipe_rb, buf, count);
 
     CVFSInode *inode = VFSGetInode(desc->inode_num);
-    if (!inode) return -1;
+    if (!inode) return -K_EBADF;
 
     /* Custom read handler for chardev & proc */
     if (inode->read_fn) {
@@ -335,31 +412,28 @@ I64 VFSRead(I64 fd, U8 *buf, I64 count) {
         if (n > 0) desc->offset += n;
         return n;
     }
-
-    if (inode->type == VFS_DIRECTORY) {
-        return -1; /* Use getdents or readdir */
-    }
+    if (inode->type == VFS_DIRECTORY) return -K_EISDIR;
+    if (inode->type != VFS_REGULAR) return -K_EINVAL;
 
     if (desc->offset >= inode->size) return 0; /* EOF */
-
-    I64 avail = inode->size - desc->offset;
-    I64 to_read = Min(avail, count);
+    I64 to_read = Min(inode->size - desc->offset, count);
     MemCpy(buf, inode->data + desc->offset, to_read);
     desc->offset += to_read;
     return to_read;
 }
 
+/* Writes count bytes, or as many as still fit on the full disk. */
 I64 VFSWrite(I64 fd, const U8 *buf, I64 count) {
-    if (fd < 0 || fd >= MAX_OPEN_FILES || !buf || count <= 0) return -K_EBADF;
-    CFileDesc *desc = &g_open_files[fd];
-    if (desc->ref_count <= 0) return -K_EBADF;
+    CFileDesc *desc = VFSGetDesc(fd);
+    if (!desc || (desc->flags & 3) == O_RDONLY) return -K_EBADF;
+    if (count < 0) return -K_EINVAL;
+    if (count == 0) return 0;
+    if (!buf) return -K_EFAULT;
 
     if (desc->is_pipe) {
-        if (!desc->pipe_rb) return -K_EPIPE;
-        if (desc->pipe_rb->ref_count < 2) {
-            /* Read end was closed: broken pipe! */
-            return -K_EPIPE;
-        }
+        if (desc->pipe_rb->ref_count < 2) return -K_EPIPE; /* the read end was closed */
+        /* The reader runs after the writer, so the pipe grows; only a full pipe refuses. */
+        if (!RingBufReserve(desc->pipe_rb, count, PIPE_MAX_SIZE)) return -K_EAGAIN;
         return RingBufWrite(desc->pipe_rb, buf, count);
     }
 
@@ -372,103 +446,105 @@ I64 VFSWrite(I64 fd, const U8 *buf, I64 count) {
         if (n > 0) desc->offset += n;
         return n;
     }
-
     if (inode->type != VFS_REGULAR) return -K_EINVAL;
 
-    I64 req_cap = desc->offset + count + 1;
-    if (req_cap > inode->capacity) {
-        I64 new_cap = (req_cap * 3) / 2 + 64;
-        U8 *new_data = (U8*)MAlloc(new_cap);
-        if (inode->data && inode->size > 0) {
-            MemCpy(new_data, inode->data, inode->size);
-            Free(inode->data);
+    if (desc->flags & O_APPEND) desc->offset = inode->size; /* another description may have written meanwhile */
+    if (desc->offset >= VFS_MAX_BYTES) return -K_EFBIG;
+    count = Min(count, VFS_MAX_BYTES - desc->offset);
+    I64 end = desc->offset + count;
+    if (end > inode->size) {
+        I64 free_bytes = VFS_MAX_BYTES - g_vfs_bytes;
+        if (end - inode->size > free_bytes) {
+            count = inode->size + free_bytes - desc->offset;
+            if (count <= 0) return -K_ENOSPC;
+            end = desc->offset + count;
         }
-        inode->data = new_data;
-        inode->capacity = new_cap;
+        I64 err = VFSResize(inode, end); /* also zero-fills a gap left by a seek past the end */
+        if (err < 0) return err;
     }
-
-    /* Zero-fill any sparse gap created by lseek past EOF */
-    if (desc->offset > inode->size && inode->data) {
-        MemSet(inode->data + inode->size, 0, desc->offset - inode->size);
-    }
-
     MemCpy(inode->data + desc->offset, buf, count);
-    desc->offset += count;
-    if (desc->offset > inode->size) {
-        inode->size = desc->offset;
-        inode->data[inode->size] = '\0';
-    }
+    desc->offset = end;
     inode->mtime = GetTimestampMs() / 1000;
     return count;
 }
 
 I64 VFSSeek(I64 fd, I64 offset, I64 whence) {
-    if (fd < 0 || fd >= MAX_OPEN_FILES) return -K_EBADF;
-    CFileDesc *desc = &g_open_files[fd];
-    if (desc->ref_count <= 0) return -K_EBADF;
+    CFileDesc *desc = VFSGetDesc(fd);
+    if (!desc) return -K_EBADF;
     if (desc->is_pipe) return -K_ESPIPE;
-
     CVFSInode *inode = VFSGetInode(desc->inode_num);
     if (!inode) return -K_EBADF;
 
-    I64 new_off = desc->offset;
-    if (whence == VFS_SEEK_SET) {
-        new_off = offset;
-    } else if (whence == VFS_SEEK_CUR) {
-        new_off += offset;
-    } else if (whence == VFS_SEEK_END) {
-        new_off = inode->size + offset;
-    } else {
-        return -K_EINVAL;
-    }
+    I64 base;
+    if (whence == VFS_SEEK_SET) base = 0;
+    else if (whence == VFS_SEEK_CUR) base = desc->offset;
+    else if (whence == VFS_SEEK_END) base = inode->size;
+    else return -K_EINVAL;
 
-    if (new_off < 0) return -K_EINVAL;
-    desc->offset = new_off;
-    return new_off;
+    if (offset > INT64_MAX - base || base + offset < 0) return -K_EINVAL; /* base is never negative */
+    desc->offset = base + offset;
+    return desc->offset;
 }
 
+/* Removes a file, device or symbolic link (the link itself, not what it points to). */
 I64 VFSUnlink(const U8 *path, const U8 *cwd) {
-    I64 inum = VFSResolvePath(path, cwd);
-    if (inum < 0) return -K_ENOENT;
-    if (inum == 0) return -K_EPERM;
-
+    I64 inum = VFSResolvePathEx(path, cwd, FALSE);
+    if (inum < 0) return inum;
     CVFSInode *node = VFSGetInode(inum);
-    if (!node) return -K_ENOENT;
     if (node->type == VFS_DIRECTORY) return -K_EISDIR;
+    VFSRemoveNode(node);
+    return 0;
+}
 
-    CVFSInode *parent = VFSGetInode(node->parent_inode);
-    if (!parent) return -K_ENOENT;
+I64 VFSRmdir(const U8 *path, const U8 *cwd) {
+    I64 inum = VFSResolvePathEx(path, cwd, FALSE);
+    if (inum < 0) return inum;
+    CVFSInode *node = VFSGetInode(inum);
+    if (node->type != VFS_DIRECTORY) return -K_ENOTDIR;
+    if (inum == 0) return -K_EBUSY;
+    if (node->num_children > 0) return -K_ENOTEMPTY;
+    VFSRemoveNode(node);
+    return 0;
+}
 
-    /* Remove from parent's children array */
-    for (I64 i = 0; i < parent->num_children; ++i) {
-        if (parent->children[i] == inum) {
-            for (I64 j = i; j < parent->num_children - 1; ++j) {
-                parent->children[j] = parent->children[j + 1];
-            }
-            parent->num_children--;
-            break;
-        }
+/* Moves old_path to new_path, replacing a file (or an empty directory) that is already there. */
+I64 VFSRename(const U8 *old_path, const U8 *new_path, const U8 *cwd) {
+    I64 inum = VFSResolvePathEx(old_path, cwd, FALSE);
+    if (inum < 0) return inum;
+    if (inum == 0) return -K_EBUSY;
+    CVFSInode *node = VFSGetInode(inum);
+    U8 name[VFS_NAME_MAX + 1];
+    I64 parent_num = VFSResolveParent(new_path, cwd, name);
+    if (parent_num < 0) return parent_num;
+    for (I64 up = parent_num; up != 0; up = g_inodes[up].parent_inode) {
+        if (up == inum) return -K_EINVAL; /* a directory cannot move into itself */
     }
-
-    if (node->data) {
-        Free(node->data);
-        node->data = NULL;
+    I64 existing = VFSFindChild(VFSGetInode(parent_num), name);
+    if (existing == inum) return 0;
+    if (existing >= 0) {
+        CVFSInode *target = VFSGetInode(existing);
+        if (target->type == VFS_DIRECTORY && node->type != VFS_DIRECTORY) return -K_EISDIR;
+        if (target->type != VFS_DIRECTORY && node->type == VFS_DIRECTORY) return -K_ENOTDIR;
+        if (target->num_children > 0) return -K_ENOTEMPTY;
+        VFSRemoveNode(target);
     }
-    node->size = 0;
-    node->name[0] = '\0';
+    VFSDetach(node);
+    VFSAttach(VFSGetInode(parent_num), inum);
+    node->parent_inode = parent_num;
+    StrNCpy(node->name, name, VFS_NAME_MAX);
+    node->ctime = GetTimestampMs() / 1000;
     return 0;
 }
 
 I64 VFSPipe(I64 *pipe_fds) {
-    if (!pipe_fds) return -1;
+    if (!pipe_fds) return -K_EFAULT;
 
     I64 r_fd = VFSAllocFileDesc();
-    if (r_fd < 0) return -1;
-
+    if (r_fd < 0) return r_fd;
     I64 w_fd = VFSAllocFileDesc();
     if (w_fd < 0) {
-        VFSClose(r_fd);
-        return -1;
+        g_open_files[r_fd].ref_count = 0;
+        return w_fd;
     }
 
     CRingBuffer *rb = RingBufCreate(PIPE_BUFFER_SIZE);
@@ -490,64 +566,41 @@ I64 VFSPipe(I64 *pipe_fds) {
 }
 
 I64 VFSSymlink(const U8 *target, const U8 *linkpath, const U8 *cwd) {
-    if (!target || !linkpath || linkpath[0] == '\0') return -K_EINVAL;
-
-    if (VFSResolvePathEx(linkpath, cwd, FALSE) >= 0) {
-        return -K_EEXIST;
-    }
-
-    U8 full_path[MAX_PATH_LEN];
-    if (linkpath[0] == '/') {
-        StrNCpy(full_path, linkpath, MAX_PATH_LEN - 1);
-    } else {
-        if (!cwd || cwd[0] == '\0') cwd = "/";
-        if (StrCmp(cwd, "/") == 0) {
-            snprintf((char*)full_path, MAX_PATH_LEN, "/%s", (const char*)linkpath);
-        } else {
-            snprintf((char*)full_path, MAX_PATH_LEN, "%s/%s", (const char*)cwd, (const char*)linkpath);
-        }
-    }
-
-    char *last_slash = strrchr((char*)full_path, '/');
-    if (!last_slash) return -K_ENOENT;
-
-    *last_slash = '\0';
-    const char *parent_path = (full_path[0] == '\0') ? "/" : (char*)full_path;
-    const char *link_name = last_slash + 1;
-
-    I64 parent_inum = VFSResolvePath((const U8*)parent_path, "/");
-    if (parent_inum < 0) return -K_ENOENT;
-
-    I64 inum = VFSAllocInode((const U8*)link_name, VFS_SYMLINK, parent_inum);
-    if (inum < 0) return -K_ENFILE;
-
+    if (!target || !linkpath) return -K_EFAULT;
+    if (target[0] == '\0') return -K_ENOENT;
+    if (StrLen(target) >= MAX_PATH_LEN) return -K_ENAMETOOLONG;
+    I64 inum = VFSCreateNode(linkpath, cwd, VFS_SYMLINK);
+    if (inum < 0) return inum;
     CVFSInode *node = VFSGetInode(inum);
-    StrNCpy(node->symlink_target, target, MAX_PATH_LEN - 1);
-    node->size = StrLen(target);
+    I64 err = VFSResize(node, StrLen(target));
+    if (err < 0) {
+        VFSRemoveNode(node);
+        return err;
+    }
+    MemCpy(node->data, target, node->size);
     node->permissions = 0777;
     return 0;
 }
 
 I64 VFSReadlink(const U8 *path, const U8 *cwd, U8 *buf, I64 bufsiz) {
-    if (!path || !buf || bufsiz <= 0) return -K_EINVAL;
+    if (!path || !buf) return -K_EFAULT;
+    if (bufsiz <= 0) return -K_EINVAL;
     I64 inum = VFSResolvePathEx(path, cwd, FALSE);
-    if (inum < 0) return -K_ENOENT;
+    if (inum < 0) return inum;
 
     CVFSInode *node = VFSGetInode(inum);
-    if (!node || node->type != VFS_SYMLINK) return -K_EINVAL;
+    if (node->type != VFS_SYMLINK) return -K_EINVAL;
 
-    I64 len = StrLen(node->symlink_target);
-    I64 to_copy = Min(len, bufsiz - 1);
-    MemCpy(buf, node->symlink_target, to_copy);
+    I64 to_copy = Min(node->size, bufsiz - 1);
+    MemCpy(buf, node->data, to_copy);
     buf[to_copy] = '\0';
     return to_copy;
 }
 
 I64 VFSChmod(const U8 *path, const U8 *cwd, I64 mode) {
     I64 inum = VFSResolvePath(path, cwd);
-    if (inum < 0) return -K_ENOENT;
+    if (inum < 0) return inum;
     CVFSInode *node = VFSGetInode(inum);
-    if (!node) return -K_ENOENT;
     node->permissions = mode & 07777;
     node->ctime = GetTimestampMs() / 1000;
     return 0;
@@ -555,9 +608,8 @@ I64 VFSChmod(const U8 *path, const U8 *cwd, I64 mode) {
 
 I64 VFSChown(const U8 *path, const U8 *cwd, I64 uid, I64 gid) {
     I64 inum = VFSResolvePath(path, cwd);
-    if (inum < 0) return -K_ENOENT;
+    if (inum < 0) return inum;
     CVFSInode *node = VFSGetInode(inum);
-    if (!node) return -K_ENOENT;
     if (uid >= 0) node->uid = uid;
     if (gid >= 0) node->gid = gid;
     node->ctime = GetTimestampMs() / 1000;
@@ -565,13 +617,11 @@ I64 VFSChown(const U8 *path, const U8 *cwd, I64 uid, I64 gid) {
 }
 
 I64 VFSStat(const U8 *path, const U8 *cwd, CKernelStat *st, Bool follow_symlink) {
-    if (!path || !st) return -K_EINVAL;
+    if (!path || !st) return -K_EFAULT;
     I64 inum = VFSResolvePathEx(path, cwd, follow_symlink);
-    if (inum < 0) return -K_ENOENT;
+    if (inum < 0) return inum;
 
     CVFSInode *node = VFSGetInode(inum);
-    if (!node) return -K_ENOENT;
-
     MemSet(st, 0, sizeof(CKernelStat));
     st->st_dev = 1;
     st->st_ino = node->inode_num;
@@ -582,7 +632,14 @@ I64 VFSStat(const U8 *path, const U8 *cwd, CKernelStat *st, Bool follow_symlink)
     else if (node->type == VFS_PIPE) st->st_mode |= 0010000;
     else st->st_mode |= 0100000;
 
-    st->st_nlink = (node->type == VFS_DIRECTORY) ? (2 + node->num_children) : 1;
+    st->st_nlink = 1;
+    if (node->type == VFS_DIRECTORY) {
+        st->st_nlink = 2;
+        for (I64 i = 0; i < node->num_children; ++i) {
+            CVFSInode *child = VFSGetInode(node->children[i]);
+            if (child && child->type == VFS_DIRECTORY) st->st_nlink++;
+        }
+    }
     st->st_uid = node->uid;
     st->st_gid = node->gid;
     st->st_size = node->size;
@@ -597,13 +654,11 @@ I64 VFSCountFiles(I64 *out_total_bytes, I64 *out_total_lines) {
     I64 bytes = 0;
     I64 lines = 0;
     for (I64 i = 0; i < g_inode_count; ++i) {
-        if (g_inodes[i].type == VFS_REGULAR) {
+        if (g_inodes[i].in_use && g_inodes[i].type == VFS_REGULAR) {
             count++;
             bytes += g_inodes[i].size;
-            if (g_inodes[i].data) {
-                for (I64 j = 0; j < g_inodes[i].size; ++j) {
-                    if (g_inodes[i].data[j] == '\n') lines++;
-                }
+            for (I64 j = 0; j < g_inodes[i].size; ++j) {
+                if (g_inodes[i].data[j] == '\n') lines++;
             }
         }
     }
@@ -614,22 +669,26 @@ I64 VFSCountFiles(I64 *out_total_bytes, I64 *out_total_lines) {
 
 U0 VFSInit() {
     g_inode_count = 0;
-    MemSet(g_inodes, 0, sizeof(g_inodes));
-    MemSet(g_open_files, 0, sizeof(g_open_files));
+    g_inodes_used = 0;
+    g_vfs_bytes = 0;
 
     /* Inode 0: Root Directory "/" */
-    I64 root = VFSAllocInode("/", VFS_DIRECTORY, 0);
-    g_inodes[root].parent_inode = 0;
+    VFSAllocInode("/", VFS_DIRECTORY, 0);
 
     /* Create Standard Unix Directory Hierarchy */
     VFSMkdir("bin", "/");
     VFSMkdir("dev", "/");
     VFSMkdir("etc", "/");
     VFSMkdir("proc", "/");
+    VFSMkdir("root", "/");
+    VFSChmod("root", "/", 0700);
     VFSMkdir("home", "/");
     VFSMkdir("home/terry", "/");
+    VFSChown("home/terry", "/", 1000, 1000);
     VFSMkdir("home/god", "/");
+    VFSChown("home/god", "/", 777, 777);
     VFSMkdir("tmp", "/");
+    VFSChmod("tmp", "/", 01777);
     VFSMkdir("var", "/");
 }
 

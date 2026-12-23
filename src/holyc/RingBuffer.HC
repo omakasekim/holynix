@@ -68,6 +68,25 @@ I64 RingBufRead(CRingBuffer *rb, U8 *dst, I64 len) {
     return nread;
 }
 
+/* Makes room for `need` more bytes, up to max_capacity in all. Returns whether they fit. */
+Bool RingBufReserve(CRingBuffer *rb, I64 need, I64 max_capacity) {
+    if (!rb || need < 0 || need > max_capacity - rb->count) return FALSE;
+    if (rb->count + need <= rb->capacity) return TRUE;
+    I64 cap = rb->capacity;
+    while (cap < rb->count + need) cap *= 2;
+    if (cap > max_capacity) cap = max_capacity;
+    U8 *grown = (U8*)MAlloc(cap);
+    I64 first = Min(rb->count, rb->capacity - rb->tail);
+    MemCpy(grown, rb->buf + rb->tail, first);
+    MemCpy(grown + first, rb->buf, rb->count - first);
+    Free(rb->buf);
+    rb->buf = grown;
+    rb->capacity = cap;
+    rb->tail = 0;
+    rb->head = rb->count % cap;
+    return TRUE;
+}
+
 U0 RingBufClear(CRingBuffer *rb) {
     if (rb) {
         rb->head = 0;

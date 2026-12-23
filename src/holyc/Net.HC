@@ -45,7 +45,7 @@ I64 NetPing(const char *target, I64 count, char *out_buf, I64 max_len) {
     else if (strcmp(target, "god.templeos.org") == 0 || strcmp(target, "templeos.org") == 0) resolved_ip = "77.77.77.77";
 
     I64 offset = 0;
-    offset += snprintf(out_buf + offset, max_len - offset,
+    offset += BufPrint(out_buf, offset, max_len,
         "PING %s (%s): 56 data bytes\n", target, resolved_ip);
 
     F64 total_time = 0.0;
@@ -62,7 +62,7 @@ I64 NetPing(const char *target, I64 count, char *out_buf, I64 max_len) {
         if (rtt > max_time) max_time = rtt;
         total_time += rtt;
 
-        offset += snprintf(out_buf + offset, max_len - offset,
+        offset += BufPrint(out_buf, offset, max_len,
             "64 bytes from %s: icmp_seq=%lld ttl=64 time=%.3f ms\n",
             resolved_ip, (long long)seq, rtt);
 
@@ -70,7 +70,7 @@ I64 NetPing(const char *target, I64 count, char *out_buf, I64 max_len) {
     }
 
     F64 avg_time = total_time / (F64)count;
-    offset += snprintf(out_buf + offset, max_len - offset,
+    offset += BufPrint(out_buf, offset, max_len,
         "\n--- %s ping statistics ---\n"
         "%lld packets transmitted, %lld packets received, 0.0%% packet loss\n"
         "round-trip min/avg/max = %.3f/%.3f/%.3f ms\n",
@@ -84,13 +84,14 @@ I64 NetStat(char *out_buf, I64 max_len) {
     if (!out_buf || max_len <= 0) return -1;
 
     I64 offset = 0;
-    offset += snprintf(out_buf + offset, max_len - offset,
+    offset += BufPrint(out_buf, offset, max_len,
+        "(simulated: HolyNix has no network)\n"
         "\033[93mKernel Interface Table\033[0m\n"
         "Iface   MTU  RX-OK  RX-ERR  RX-DRP  TX-OK  TX-ERR  TX-DRP Flags\n"
         "---------------------------------------------------------------\n");
 
     for (I64 i = 0; i < g_net_iface_count; ++i) {
-        offset += snprintf(out_buf + offset, max_len - offset,
+        offset += BufPrint(out_buf, offset, max_len,
             "%-6s %5d %6lld       0       0 %6lld       0       0 %s\n",
             g_net_ifaces[i].name,
             (strcmp(g_net_ifaces[i].name, "lo") == 0) ? 65536 : 1500,
@@ -99,7 +100,7 @@ I64 NetStat(char *out_buf, I64 max_len) {
             g_net_ifaces[i].is_up ? "UP LOOPBACK RUNNING" : "DOWN");
     }
 
-    offset += snprintf(out_buf + offset, max_len - offset,
+    offset += BufPrint(out_buf, offset, max_len,
         "\n\033[93mActive Internet connections (servers and established)\033[0m\n"
         "Proto Recv-Q Send-Q Local Address           Foreign Address         State\n"
         "tcp        0      0 0.0.0.0:22              0.0.0.0:*               LISTEN\n"
@@ -113,7 +114,7 @@ I64 NetStat(char *out_buf, I64 max_len) {
 /*
  * HTTP Network Client (curl / fetch)
  */
-I64 NetCurl(const char *url, I64 flags, const char *outfile, char *out_buf, I64 max_len) {
+I64 NetCurl(const char *url, I64 flags, char *out_buf, I64 max_len) {
     if (!url || !out_buf || max_len <= 0) return -1;
 
     char host[128] = "localhost";
@@ -180,7 +181,7 @@ I64 NetCurl(const char *url, I64 flags, const char *outfile, char *out_buf, I64 
     I64 offset = 0;
 
     if (flags & (CURL_FLAG_VERBOSE | CURL_FLAG_HEAD_ONLY)) {
-        offset += snprintf(out_buf + offset, max_len - offset,
+        offset += BufPrint(out_buf, offset, max_len,
             "HTTP/1.1 200 OK\r\n"
             "Date: Sat, 24 Oct 2026 12:00:00 GMT\r\n"
             "Server: HolyNix-HTTP/1.0 (Terry Davis Edition)\r\n"
@@ -191,12 +192,7 @@ I64 NetCurl(const char *url, I64 flags, const char *outfile, char *out_buf, I64 
     }
 
     if (!(flags & CURL_FLAG_HEAD_ONLY)) {
-        offset += snprintf(out_buf + offset, max_len - offset, "%s", body);
-    }
-
-    /* Save to VFS file if requested */
-    if (outfile && outfile[0] != '\0') {
-        VFSCreateFile(outfile, "/", (const U8*)body, (I64)body_len);
+        offset += BufPrint(out_buf, offset, max_len, "%s", body);
     }
 
     return offset;

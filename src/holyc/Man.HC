@@ -15,6 +15,7 @@
 #include "Types.HC"
 #include "VFS.HC"
 #include "Terminal.HC"
+#include "Syscall.HC"
 
 typedef struct {
     const char *name;
@@ -26,7 +27,7 @@ typedef struct {
 
 static const ManEntry g_man_pages[] = {
     { "ls", 1, "list directory contents",
-      "ls [-l] [-a] [PATH]",
+      "ls [-l] [-a] [-d] [PATH...]",
       "List information about the FILEs (the current directory by default).\n"
       "Options:\n"
       "  -a    do not ignore entries starting with .\n"
@@ -37,22 +38,26 @@ static const ManEntry g_man_pages[] = {
       "Concatenate FILE(s) to standard output. With no FILE, read standard input." },
 
     { "grep", 1, "print lines that match patterns",
-      "grep [-i] [-n] [-v] PATTERN [FILE]",
-      "Search for PATTERN in each FILE or standard input.\n"
+      "grep [-i] [-n] [-v] [-c] [-q] [-E | -F] PATTERN [FILE...]",
+      "Search for PATTERN, a basic regular expression, in each FILE or standard input.\n"
       "Options:\n"
       "  -i    ignore case distinctions in patterns and data\n"
       "  -n    prefix each line of output with the 1-based line number\n"
-      "  -v    invert the sense of matching, to select non-matching lines" },
+      "  -v    invert the sense of matching, to select non-matching lines\n"
+      "  -c    print only the number of matching lines\n"
+      "  -q    print nothing; the exit status tells\n"
+      "  -E    PATTERN is an extended regular expression\n"
+      "  -F    PATTERN is plain text" },
 
     { "man", 1, "format and display on-line manual pages",
       "man [SECTION] PAGE",
       "Display manual page for PAGE. Searches section 1 (commands) and 2 (syscalls)." },
 
-    { "god", 1, "consult the TempleOS 100,000-word divine oracle",
+    { "god", 1, "consult the TempleOS-style word oracle",
       "god [COUNT]",
       "Generate COUNT divine words from the Holy Spirit via TempleOS oracle." },
 
-    { "holyc", 1, "compile and execute HolyC programs or launch REPL",
+    { "holyc", 1, "interpret HolyC programs or launch REPL",
       "holyc [SCRIPT.HC]",
       "With no arguments, starts interactive HolyC REPL. Otherwise executes script." },
 
@@ -73,49 +78,51 @@ static const ManEntry g_man_pages[] = {
       "wintile [-h | -v]",
       "Splits terminal screen into dual interactive panes (Shell & Divine Top)." },
 
-    { "curl", 1, "transfer a URL via HTTP network client",
+    { "curl", 1, "transfer a URL via HTTP (simulated)",
       "curl [-i] [-v] [-s] [-o FILE] URL",
-      "Transfer data from or to a server using HTTP.\n"
+      "Prints made-up answers for a URL; HolyNix has no network and nothing leaves the machine.\n"
       "Options:\n"
       "  -i, -v    include protocol response headers in the output\n"
       "  -s        silent mode: don't show transfer meter\n"
       "  -o FILE   write output to specified VFS FILE instead of stdout" },
 
-    { "stty", 1, "change and print terminal line settings",
-      "stty [-a] [size | raw | cooked | echo | -echo]",
-      "Print or change terminal characteristics such as baud rate, rows, and echo." },
+    { "stty", 1, "print terminal line settings",
+      "stty [-a | size]",
+      "Print the baud rate, rows and columns. The shell sets the terminal mode itself." },
 
     { "su", 1, "change user ID or become superuser",
       "su [USER]",
-      "Change the current task user context to USER (default: root)." },
+      "Change the user of the shell to root, terry or god (default: root). There are no passwords,\n"
+      "so this and sudo guard against mistakes, not against anybody at the keyboard." },
 
     { "sudo", 1, "execute a command as the superuser (root)",
       "sudo COMMAND [ARGS...]",
-      "Execute COMMAND with root (UID 0) privileges, then restore previous user." },
+      "Execute COMMAND with root (UID 0) privileges, then restore previous user. Asks for no password." },
 
     { "id", 1, "print real and effective user and group IDs",
       "id [USER]",
       "Print user and group information for current or specified USER." },
 
-    { "redsea", 1, "TempleOS 64-bit RedSea filesystem inspector",
+    { "redsea", 1, "RedSea-style disk image tool",
       "redsea [inspect | ls | cat | put | extract | fsck] [--json] IMAGE [ARGS...]",
-      "Inspect, list files, read/write contiguous clusters, extract files, and run fsck on 64-bit RedSea disk images." },
+      "Inspect, list files, read/write contiguous clusters, extract files, and run fsck on images in HolyNix's\n"
+      "simplified RedSea layout (8 files, 4096 sectors). Real TempleOS disks are not supported." },
 
-    { "disasm", 1, "in-kernel x86-64 machine instruction disassembler",
+    { "disasm", 1, "x86-64 instruction decoder",
       "disasm [--json] [ADDR [COUNT]] | disasm [--json] --hex \"HEX_BYTES\"",
-      "Disassemble Ring-0 memory addresses or arbitrary x86-64 machine byte sequences." },
+      "Decode the x86-64 instructions in HEX_BYTES. With an address it prints a fixed sample listing." },
 
     { "tar", 1, "POSIX USTAR archive utility",
-      "tar [-c | -x | -t] -f ARCHIVE [FILES...]",
-      "Manipulate archive files in POSIX standard USTAR format." },
+      "tar -cf ARCHIVE PATH... | tar -tf ARCHIVE | tar -xf ARCHIVE [DIRECTORY]",
+      "Pack files and directories, list, or extract (to /tmp by default) USTAR archives." },
 
     { "sysctl", 1, "configure kernel parameters at runtime",
       "sysctl [-a | -w KEY=VALUE]",
       "Examine and modify kernel parameters under /proc/sys." },
 
-    { "ping", 1, "send ICMP ECHO_REQUEST packets to network hosts",
+    { "ping", 1, "simulated ping",
       "ping [-c COUNT] HOST",
-      "Send ICMP echo requests and report round-trip times and packet statistics." },
+      "Prints made-up round-trip times; HolyNix has no network." },
 
     { "doldoc", 1, "render TempleOS DolDoc markup documents in ANSI",
       "doldoc FILE.DD",
@@ -124,7 +131,8 @@ static const ManEntry g_man_pages[] = {
     { "test", 1, "check file types and compare values",
       "test EXPRESSION  or  [ EXPRESSION ]",
       "Evaluate EXPRESSION and return 0 (true) or 1 (false).\n"
-      "Supported checks: -f FILE, -d DIR, -z STR, -n STR, S1 = S2, N1 -eq N2" },
+      "Supported checks: -e -f -d -L -s -r -w -x FILE, -z -n STR, S1 = S2, S1 != S2,\n"
+      "N1 -eq -ne -lt -le -gt -ge N2, and ! before any of them. Status 2 is a usage error." },
 
     { "open", 2, "open and possibly create a file",
       "int open(const char *pathname, int flags, mode_t mode)",
@@ -140,7 +148,7 @@ static const ManEntry g_man_pages[] = {
 
     { "fork", 2, "create a child process",
       "pid_t fork(void)",
-      "Creates a new process by duplicating the calling process." },
+      "Always fails with ENOSYS: tasks share one address space, so there is nothing to duplicate." },
 
     { "stat", 2, "get file status",
       "int stat(const char *pathname, struct stat *statbuf)",
@@ -150,22 +158,22 @@ static const ManEntry g_man_pages[] = {
 static const I64 g_man_page_count = sizeof(g_man_pages) / sizeof(g_man_pages[0]);
 
 U0 ManDisplayPage(const ManEntry *e) {
-    Print("\033[93m%s(%d)\033[0m                      \033[96mHolyC Unix Manual\033[0m                      \033[93m%s(%d)\033[0m\n\n",
+    ShellPrintOut("\033[93m%s(%d)\033[0m                      \033[96mHolyC Unix Manual\033[0m                      \033[93m%s(%d)\033[0m\n\n",
           e->name, e->section, e->name, e->section);
 
-    Print("\033[92mNAME\033[0m\n");
-    Print("       %s - %s\n\n", e->name, e->desc);
+    ShellPrintOut("\033[92mNAME\033[0m\n");
+    ShellPrintOut("       %s - %s\n\n", e->name, e->desc);
 
-    Print("\033[92mSYNOPSIS\033[0m\n");
-    Print("       \033[97m%s\033[0m\n\n", e->synopsis);
+    ShellPrintOut("\033[92mSYNOPSIS\033[0m\n");
+    ShellPrintOut("       \033[97m%s\033[0m\n\n", e->synopsis);
 
-    Print("\033[92mDESCRIPTION\033[0m\n");
-    Print("       %s\n\n", e->details);
+    ShellPrintOut("\033[92mDESCRIPTION\033[0m\n");
+    ShellPrintOut("       %s\n\n", e->details);
 
-    Print("\033[92mAUTHOR\033[0m\n");
-    Print("       HolyC-Unix Kernel Team (Terry A. Davis Memorial Architecture)\n\n");
+    ShellPrintOut("\033[92mAUTHOR\033[0m\n");
+    ShellPrintOut("       HolyC-Unix Kernel Team (Terry A. Davis Memorial Architecture)\n\n");
 
-    Print("\033[93mHolyC-Unix 0.3.1\033[0m                 \033[90mNovember 2026\033[0m                      \033[93m%s(%d)\033[0m\n",
+    ShellPrintOut("\033[93mHolyC-Unix 0.3.1\033[0m                 \033[90mNovember 2026\033[0m                      \033[93m%s(%d)\033[0m\n",
           e->name, e->section);
 }
 
@@ -184,18 +192,18 @@ I64 ManLookup(const char *page, int sec_filter) {
 
 I64 ManApropos(const char *keyword) {
     I64 matches = 0;
-    Print("\033[93m=== Manpage Keyword Search for '%s' ===\033[0m\n", keyword);
+    ShellPrintOut("\033[93m=== Manpage Keyword Search for '%s' ===\033[0m\n", keyword);
     for (I64 i = 0; i < g_man_page_count; ++i) {
         if (strcasestr(g_man_pages[i].name, keyword) != NULL ||
             strcasestr(g_man_pages[i].desc, keyword) != NULL ||
             strcasestr(g_man_pages[i].details, keyword) != NULL) {
-            Print("  \033[92m%-12s\033[0m (%d) - %s\n",
+            ShellPrintOut("  \033[92m%-12s\033[0m (%d) - %s\n",
                   g_man_pages[i].name, g_man_pages[i].section, g_man_pages[i].desc);
             matches++;
         }
     }
     if (matches == 0) {
-        Print("  No matching manpages found for '%s'.\n", keyword);
+        ShellPrintOut("  No matching manpages found for '%s'.\n", keyword);
         return 1;
     }
     return 0;
@@ -204,7 +212,7 @@ I64 ManApropos(const char *keyword) {
 I64 ManWhatis(const char *cmd) {
     for (I64 i = 0; i < g_man_page_count; ++i) {
         if (strcmp(g_man_pages[i].name, cmd) == 0) {
-            Print("%s (%d) - %s\n", g_man_pages[i].name, g_man_pages[i].section, g_man_pages[i].desc);
+            ShellPrintOut("%s (%d) - %s\n", g_man_pages[i].name, g_man_pages[i].section, g_man_pages[i].desc);
             return 0;
         }
     }

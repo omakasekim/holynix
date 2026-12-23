@@ -18,7 +18,7 @@ static I64 ProcVersionRead(CVFSInode *inode, U8 *buf, I64 count, I64 offset) {
     (U0)inode;
     static const char ver_str[] =
         "HolyC Unix Kernel (TerryDavis-Edition) version 0.3.1-holyc (x86_64/arm64)\n"
-        "TempleOS-Compatible 64-Bit Micro-Kernel & Terminal OS\n"
+        "TempleOS-inspired Terminal OS, running as one host process\n"
         "God's Chosen Operating System. Compiled with HolyC on macOS Darwin.\n";
     I64 len = StrLen((const U8*)ver_str);
     if (offset >= len) return 0;
@@ -44,7 +44,7 @@ static I64 ProcUptimeRead(CVFSInode *inode, U8 *buf, I64 count, I64 offset) {
 
 static I64 ProcLoadavgRead(CVFSInode *inode, U8 *buf, I64 count, I64 offset) {
     (U0)inode;
-    static const char load_str[] = "0.08 0.02 0.01 1/64 1\n";
+    static const char load_str[] = "0.00 0.00 0.00 1/64 1\n";
     I64 len = StrLen((const U8*)load_str);
     if (offset >= len) return 0;
     I64 to_copy = Min(len - offset, count);
@@ -56,15 +56,14 @@ static I64 ProcMemInfoRead(CVFSInode *inode, U8 *buf, I64 count, I64 offset) {
     (U0)inode;
     U8 tmp[512];
     snprintf((char*)tmp, sizeof(tmp),
-        "MemTotal:       65536 kB\n"
-        "MemFree:        49152 kB\n"
-        "MemAvailable:   53248 kB\n"
-        "Buffers:         2048 kB\n"
-        "Cached:          8192 kB\n"
-        "KernelHeap:      4096 kB\n"
-        "VFSInodes:       %lld\n"
+        "MemTotal:       %lld kB\n"
+        "MemFree:        %lld kB\n"
+        "Cached:         %lld kB\n"
+        "VFSInodes:      %lld\n"
         "TempleOS Ring:   64-bit Flat Memory (No paging tricks)\n",
-        (long long)g_inode_count);
+        /* The RAM file system is the only memory the kernel accounts for */
+        (long long)(VFS_MAX_BYTES / 1024), (long long)((VFS_MAX_BYTES - g_vfs_bytes) / 1024),
+        (long long)((g_vfs_bytes + 1023) / 1024), (long long)g_inodes_used);
     I64 len = StrLen(tmp);
     if (offset >= len) return 0;
     I64 to_copy = Min(len - offset, count);
@@ -91,8 +90,8 @@ static I64 ProcCpuInfoRead(CVFSInode *inode, U8 *buf, I64 count, I64 offset) {
 
 static I64 ProcTasksRead(CVFSInode *inode, U8 *buf, I64 count, I64 offset) {
     (U0)inode;
-    U8 *tasks_buf = (U8*)MAlloc(4096);
-    I64 len = KernelFormatProcTasks(tasks_buf, 4096);
+    U8 *tasks_buf = (U8*)MAlloc(8192);
+    I64 len = KernelFormatProcTasks(tasks_buf, 8192);
     I64 result = 0;
     if (offset < len) {
         I64 to_copy = Min(len - offset, count);
@@ -172,7 +171,7 @@ extern I64 ModuleFormatProc(char *out_buf, I64 max_len);
 
 static I64 ProcModulesRead(CVFSInode *inode, U8 *buf, I64 count, I64 offset) {
     (U0)inode;
-    char tmp[1024];
+    char tmp[2048];
     I64 len = ModuleFormatProc(tmp, sizeof(tmp));
     if (offset >= len) return 0;
     I64 to_copy = Min(len - offset, count);

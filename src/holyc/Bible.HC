@@ -91,7 +91,7 @@ I64 BibleSearch(const char *query, char *out_buf, I64 max_len) {
         if (strcasestr(g_bible_verses[i].text, query) != NULL ||
             strcasestr(g_bible_verses[i].book, query) != NULL) {
             count++;
-            offset += snprintf(out_buf + offset, max_len - offset,
+            offset += BufPrint(out_buf, offset, max_len,
                                "\033[93m[%s %lld:%lld]\033[0m %s\n",
                                g_bible_verses[i].book,
                                (long long)g_bible_verses[i].chapter,

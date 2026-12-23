@@ -13,12 +13,15 @@
 /* System Limits */
 #define MAX_TASKS          64
 #define MAX_FDS            32
-#define MAX_PATH_LEN       256
-#define MAX_INODES         256
+#define MAX_PATH_LEN       1024   /* a path, with its terminating NUL */
+#define VFS_NAME_MAX       255    /* one path component */
+#define VFS_MAX_LINKS      40     /* symbolic links followed in one lookup */
+#define VFS_MAX_BYTES      (64LL * 1024 * 1024)  /* file data the RAM file system holds */
+#define MAX_INODES         4096
 #define MAX_OPEN_FILES     128
-#define PIPE_BUFFER_SIZE   4096
+#define PIPE_BUFFER_SIZE   4096                  /* a pipe's first allocation ... */
+#define PIPE_MAX_SIZE      (16LL * 1024 * 1024)  /* ... and the most it grows to */
 #define DMESG_BUFFER_SIZE  8192
-#define MAX_CHILDREN       32
 
 /* Task / Process States */
 #define TASK_UNUSED        0
@@ -67,7 +70,11 @@
 #define K_EIO              5
 #define K_EBADF            9
 #define K_ECHILD           10
+#define K_EAGAIN           11
+#define K_ENOMEM           12
 #define K_EACCES           13
+#define K_EFAULT           14
+#define K_EBUSY            16
 #define K_EEXIST           17
 #define K_ENODEV           19
 #define K_ENOTDIR          20
@@ -75,8 +82,15 @@
 #define K_EINVAL           22
 #define K_ENFILE           23
 #define K_EMFILE           24
+#define K_EFBIG            27
+#define K_ENOSPC           28
 #define K_ESPIPE           29
 #define K_EPIPE            32
+#define K_ERANGE           34
+#define K_ENAMETOOLONG     36
+#define K_ENOSYS           38
+#define K_ENOTEMPTY        39
+#define K_ELOOP            40
 
 /* Seek Whence */
 #define VFS_SEEK_SET       0
@@ -92,6 +106,13 @@
 #define SIGPIPE            13
 #define SIGALRM            14
 #define SIGTERM            15
+
+/* Job-control signals have different host numbers on macOS; these are the Linux ones. */
+#define K_SIGCHLD          17
+#define K_SIGCONT          18
+#define K_SIGSTOP          19
+#define K_SIGTSTP          20
+#define K_NSIG             64
 
 /* Unix System Call Numbers */
 #define SYS_EXIT           1
@@ -120,6 +141,8 @@
 #define SYS_SYMLINK        24
 #define SYS_READLINK       25
 #define SYS_STAT_INODE     26
+#define SYS_RMDIR          27
+#define SYS_RENAME         28
 
 /* Standard File Descriptors */
 #define STDIN_FILENO       0
@@ -160,5 +183,53 @@ class CRingBuffer;
 typedef I64 (*DeviceReadFn)(CVFSInode *inode, U8 *buf, I64 count, I64 offset);
 typedef I64 (*DeviceWriteFn)(CVFSInode *inode, const U8 *buf, I64 count, I64 offset);
 typedef I64 (*TaskEntryFn)(U0 *arg);
+
+/* Set by Ctrl+C while a command runs; system calls and the shell's loops then stop with -K_EINTR. */
+static volatile sig_atomic_t g_interrupted = 0;
+
+/* The message for a (positive or negative) K_E* number. */
+static const char *KErrStr(I64 err) {
+    switch (err < 0 ? -err : err) {
+        case K_EPERM:        return "Operation not permitted";
+        case K_ENOENT:       return "No such file or directory";
+        case K_ESRCH:        return "No such process";
+        case K_EINTR:        return "Interrupted";
+        case K_EIO:          return "Input/output error";
+        case K_EBADF:        return "Bad file descriptor";
+        case K_ECHILD:       return "No child processes";
+        case K_EAGAIN:       return "Resource temporarily unavailable";
+        case K_ENOMEM:       return "Cannot allocate memory";
+        case K_EACCES:       return "Permission denied";
+        case K_EFAULT:       return "Bad address";
+        case K_EBUSY:        return "Device or resource busy";
+        case K_EEXIST:       return "File exists";
+        case K_ENODEV:       return "No such device";
+        case K_ENOTDIR:      return "Not a directory";
+        case K_EISDIR:       return "Is a directory";
+        case K_EINVAL:       return "Invalid argument";
+        case K_ENFILE:       return "Too many open files in system";
+        case K_EMFILE:       return "Too many open files";
+        case K_EFBIG:        return "File too large";
+        case K_ENOSPC:       return "No space left on device";
+        case K_ESPIPE:       return "Illegal seek";
+        case K_EPIPE:        return "Broken pipe";
+        case K_ERANGE:       return "Result too large";
+        case K_ENAMETOOLONG: return "File name too long";
+        case K_ENOSYS:       return "Function not implemented";
+        case K_ENOTEMPTY:    return "Directory not empty";
+        case K_ELOOP:        return "Too many levels of symbolic links";
+        default:             return "Unknown error";
+    }
+}
+
+/* snprintf at buf + at in a buffer of cap bytes. Returns the characters added; text that does not fit is cut. */
+I64 BufPrint(char *buf, I64 at, I64 cap, const char *fmt, ...) {
+    if (at < 0 || at >= cap) return 0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + at, (size_t)(cap - at), fmt, ap);
+    va_end(ap);
+    return n < 0 ? 0 : Min((I64)n, cap - 1 - at);
+}
 
 #endif /* TYPES_HC */

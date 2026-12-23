@@ -25,6 +25,7 @@
 #include "Net.HC"
 #include "Man.HC"
 #include "Games.HC"
+#include "Disk.HC"
 #include "Shell.HC"
 
 /* Initial embedded Ramdisk File Assets */
@@ -43,11 +44,11 @@ static const char g_init_motd[] =
     "  \033[92mTerry A. Davis Memorial Edition - God's Chosen System\033[0m\n"
     " =======================================================\n"
     "\n"
-    " * 64-Bit Microkernel Architecture with Preemptive Tasks\n"
+    " * A Unix-like Kernel Written in HolyC, in One Host Process\n"
     " * TempleOS 16-Color ANSI Terminal & Interactive Shell\n"
     " * Unix VFS, /proc, /dev nodes, and Unix Pipelines\n"
     " * Native In-Kernel HolyC Scripting Engine & REPL\n"
-    " * Terry Davis 100,000-Word Divine Oracle at /dev/god\n"
+    " * Terry Davis Divine Word Oracle at /dev/god\n"
     "\n"
     " Type \033[92mhelp\033[0m for command list.\n"
     " Type \033[92mgod\033[0m to consult the divine oracle.\n"
@@ -134,8 +135,18 @@ U0 KernelPopulateRamdisk() {
         "$ID,-2$\n"
         "$BK,1$Simplicity is Divine!$BK,0$\n";
     VFSCreateFile("/home/terry/welcome.DD", "/", (const U8*)welcome_dd, StrLen((const U8*)welcome_dd));
-    VFSCreateFile("/home/terry/.holysh_history", "/", (const U8*)"uname -a\ncat /etc/motd\ngod 5\n", 28);
+    VFSCreateFile("/home/terry/.holysh_history", "/", (const U8*)"uname -a\ncat /etc/motd\ngod 5\n", 29);
     ManInitRamdisk();
+
+    /* What is in a user's home belongs to that user */
+    static const struct { const char *home; I64 uid; } homes[] = { { "/home/terry", 1000 }, { "/home/god", 777 } };
+    for (I64 h = 0; h < 2; ++h) {
+        CVFSInode *dir = VFSGetInode(VFSResolvePath(homes[h].home, "/"));
+        for (I64 i = 0; dir && i < dir->num_children; ++i) {
+            CVFSInode *file = VFSGetInode(dir->children[i]);
+            file->uid = file->gid = homes[h].uid;
+        }
+    }
 }
 
 I64 InitProcessTask(U0 *arg) {
@@ -530,7 +541,7 @@ I64 KernelRunTests() {
     /* Test 19: POSIX USTAR Tar Archiver */
     total++;
     Print("[TEST %lld] POSIX USTAR Tar Creation & Extraction: ", (long long)total);
-    I64 tar_c = TarCreate("/tmp/unit_test.tar", "/etc/passwd");
+    I64 tar_c = TarCreate("/tmp/unit_test.tar", (const char*[]){ "/etc/passwd" }, 1);
     char tar_ls[1024];
     I64 tar_l = TarList("/tmp/unit_test.tar", tar_ls, sizeof(tar_ls));
     I64 tar_x = TarExtract("/tmp/unit_test.tar", "/tmp/tar_test_out");
@@ -691,7 +702,7 @@ I64 KernelRunTests() {
     total++;
     Print("[TEST %lld] HTTP Network Client (curl, headers, endpoints): ", (long long)total);
     char curl_buf[1024];
-    I64 c_len = NetCurl("http://localhost/", CURL_FLAG_VERBOSE, NULL, curl_buf, sizeof(curl_buf));
+    I64 c_len = NetCurl("http://localhost/", CURL_FLAG_VERBOSE, curl_buf, sizeof(curl_buf));
     if (c_len > 0 && strstr(curl_buf, "HTTP/1.1 200 OK") != NULL && strstr(curl_buf, "HolyNix-HTTP") != NULL) {
         Print("\033[92mPASS\033[0m\n");
         passed++;
@@ -1041,6 +1052,15 @@ I64 KernelRunTests() {
     return (passed == total) ? 0 : 1;
 }
 
+/* Writes the disk image at the end of a run. Returns `status`, or 1 when the image could not be written. */
+static I32 KernelShutdown(I64 status) {
+    if (!g_disk_path) return (I32)status;
+    char err[256];
+    if (DiskSave(g_disk_path, err, sizeof(err)) == 0) return (I32)status;
+    Print("holy_unix: cannot write the disk image %s: %s\n", g_disk_path, err);
+    return status ? (I32)status : 1;
+}
+
 I32 main(I32 argc, char **argv) {
     Bool test_mode = FALSE;
     Bool bench_mode = FALSE;
@@ -1056,6 +1076,8 @@ I32 main(I32 argc, char **argv) {
             bench_mode = TRUE;
         } else if (strcmp(argv[i], "--json") == 0) {
             json_mode = TRUE;
+        } else if (strcmp(argv[i], "--disk") == 0 && i + 1 < argc) {
+            g_disk_path = argv[++i];
         } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
             batch_cmd = argv[++i];
         } else if ((strcmp(argv[i], "-e") == 0 || strcmp(argv[i], "--eval") == 0) && i + 1 < argc) {
@@ -1068,21 +1090,38 @@ I32 main(I32 argc, char **argv) {
             Print("Usage: holy_unix [options] [script.sh / script.HC]\n"
                   "Options:\n"
                   "  --test           Run automated kernel subsystem verification\n"
-                  "  --bench [--json] Run HolyC JIT & kernel performance benchmark\n"
+                  "  --bench [--json] Measure the HolyC interpreter and the kernel\n"
                   "  -c <command>     Execute shell command non-interactively\n"
                   "  -e, --eval <hc>  Evaluate inline HolyC statements non-interactively\n"
+                  "  --disk <file>    Keep the file system in this host file: loaded at start, written by\n"
+                  "                   sync and at exit (made when it does not exist)\n"
                   "  -v, --version    Display kernel version\n"
                   "  -h, --help       Show help\n");
             return 0;
         } else if (argv[i][0] != '-') {
             script_file = argv[i];
+        } else {
+            Print("holy_unix: %s: unknown option, or its value is missing (see --help)\n", argv[i]);
+            return 2;
         }
     }
 
     /* Boot HolyC Unix Kernel Core */
     KernelBoot();
+    g_current_pid = 1; /* everything below runs as init, which belongs to the user terry */
+
+    if (g_disk_path && !test_mode && !bench_mode) {
+        char err[256];
+        if (DiskLoad(g_disk_path, err, sizeof(err)) < 0) {
+            Print("holy_unix: cannot use the disk image %s: %s\n", g_disk_path, err);
+            return 1;
+        }
+    } else {
+        g_disk_path = NULL;
+    }
 
     if (test_mode) {
+        g_current_pid = 0; /* as root */
         return (I32)KernelRunTests();
     }
 
@@ -1091,42 +1130,21 @@ I32 main(I32 argc, char **argv) {
         return 0;
     }
 
-    if (eval_code) {
-        g_current_pid = 1;
-        CTask *t = TaskGetCurrent();
-        if (t) StrCpy(t->cwd, "/home/terry");
-        HolyCEvalString(eval_code);
-        return 0;
-    }
+    if (eval_code) return KernelShutdown(HolyCEvalString(eval_code));
 
     if (script_file) {
-        g_current_pid = 1;
-        CTask *t = TaskGetCurrent();
-        if (t) StrCpy(t->cwd, "/home/terry");
         const char *ext = strrchr(script_file, '.');
-        if (ext && strcmp(ext, ".HC") == 0) {
-            HolyCRunScript((const U8*)script_file);
-            return 0;
-        } else {
-            return (I32)ShellExecuteScript(script_file);
-        }
+        if (ext && strcmp(ext, ".HC") == 0) return KernelShutdown(HolyCRunScript((const U8*)script_file));
+        return KernelShutdown(ShellExecuteScript(script_file));
     }
 
     if (batch_cmd) {
         ShellInitEnv();
-        g_current_pid = 1;
-        CTask *t = TaskGetCurrent();
-        if (t) StrCpy(t->cwd, "/home/terry");
         /* Run like a script, so a command of several lines (and a here-document) works as in sh -c. */
-        static char cmd_copy[8192];
-        size_t cmd_len = strlen(batch_cmd);
-        if (cmd_len >= sizeof(cmd_copy)) {
-            Print("holysh: -c: the command is longer than %zu characters\n", sizeof(cmd_copy) - 1);
-            return 2;
-        }
-        memcpy(cmd_copy, batch_cmd, cmd_len + 1);
+        char *cmd_copy = HolyCStrDup(batch_cmd);
         ShellRunScriptText(cmd_copy, "-c");
-        return (int)(g_last_exit_code & 0xff); /* like sh -c: the status of the last command */
+        Free(cmd_copy);
+        return KernelShutdown(g_last_exit_code & 0xff); /* like sh -c: the status of the last command */
     }
 
     /* Interactive Terminal OS Session */
@@ -1138,6 +1156,8 @@ I32 main(I32 argc, char **argv) {
 
     /* Clean OS Shutdown */
     TermRestore();
+    I32 status = KernelShutdown(0);
+    if (status) return status;
     Print("\n\033[93m[HolyC Unix Kernel: Orderly System Shutdown Completed. God be with you.]\033[0m\n");
     return 0;
 }

@@ -41,15 +41,6 @@ const U8 *GodGetWord() {
     return g_god_words[idx];
 }
 
-U0 GodSpeak(I64 count) {
-    if (count <= 0) count = 7;
-    "God says: \033[93m";
-    for (I64 i = 0; i < count; ++i) {
-        "%s%s", GodGetWord(), (i + 1 < count) ? " " : "";
-    }
-    "\033[0m\n";
-}
-
 I64 GodStreamRead(U8 *buf, I64 count) {
     if (!buf || count <= 0) return 0;
     I64 written = 0;

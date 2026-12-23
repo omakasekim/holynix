@@ -28,6 +28,7 @@ class CTask {
 
 static CTask g_tasks[MAX_TASKS];
 static I64 g_current_pid = 0;
+static I64 g_last_exit_code = 0; /* the status of the shell's last command ($?) */
 static I64 g_system_ticks = 0;
 static I64 g_kernel_start_time_ms = 0;
 
@@ -53,7 +54,7 @@ CTask *TaskGetByPid(I64 pid) {
 I64 TaskFormatProcTasks(U8 *buf, I64 max_len) {
     if (!buf || max_len <= 0) return 0;
     I64 offset = 0;
-    offset += snprintf((char*)buf + offset, max_len - offset,
+    offset += BufPrint((char*)buf, offset, max_len,
         "  PID  PPID STATE     TICKS COMMAND\n");
 
     for (I64 i = 0; i < MAX_TASKS; ++i) {
@@ -66,7 +67,7 @@ I64 TaskFormatProcTasks(U8 *buf, I64 max_len) {
             case TASK_ZOMBIE:   st_str = "ZOMBIE  "; break;
             case TASK_STOPPED:  st_str = "STOPPED "; break;
         }
-        offset += snprintf((char*)buf + offset, max_len - offset,
+        offset += BufPrint((char*)buf, offset, max_len,
             "%5lld %5lld %s %7lld %s\n",
             (long long)g_tasks[i].pid,
             (long long)g_tasks[i].ppid,
@@ -86,7 +87,7 @@ I64 KernelFormatProcTasks(U8 *buf, I64 max_len) {
 I64 TaskFormatProcTasksJson(U8 *buf, I64 max_len) {
     if (!buf || max_len <= 0) return 0;
     I64 offset = 0;
-    offset += snprintf((char*)buf + offset, max_len - offset, "{\"tasks\":[");
+    offset += BufPrint((char*)buf, offset, max_len, "{\"tasks\":[");
     Bool first = TRUE;
     for (I64 i = 0; i < MAX_TASKS; ++i) {
         if (g_tasks[i].state == TASK_UNUSED) continue;
@@ -98,7 +99,7 @@ I64 TaskFormatProcTasksJson(U8 *buf, I64 max_len) {
             case TASK_ZOMBIE:   st_str = "ZOMBIE"; break;
             case TASK_STOPPED:  st_str = "STOPPED"; break;
         }
-        offset += snprintf((char*)buf + offset, max_len - offset,
+        offset += BufPrint((char*)buf, offset, max_len,
             "%s{\"pid\":%lld,\"ppid\":%lld,\"state\":\"%s\",\"ticks\":%lld,\"uid\":%lld,\"command\":\"%s\"}",
             first ? "" : ",",
             (long long)g_tasks[i].pid,
@@ -110,19 +111,24 @@ I64 TaskFormatProcTasksJson(U8 *buf, I64 max_len) {
         first = FALSE;
         if (offset >= max_len - 128) break;
     }
-    offset += snprintf((char*)buf + offset, max_len - offset, "]}\n");
+    offset += BufPrint((char*)buf, offset, max_len, "]}\n");
     return offset;
 }
 
 I64 TaskSpawn(const U8 *name, TaskEntryFn fn, U0 *arg, I64 ppid) {
+    CTask *parent = TaskGetByPid(ppid);
+    if (!name || !parent) return -K_EINVAL;
     I64 slot = -1;
-    for (I64 i = 1; i < MAX_TASKS; ++i) {
-        if (g_tasks[i].state == TASK_UNUSED) {
-            slot = i;
-            break;
-        }
+    for (I64 i = 1; i < MAX_TASKS && slot < 0; ++i) {
+        if (g_tasks[i].state == TASK_UNUSED) slot = i;
     }
-    if (slot < 0) return -1; /* Process table full */
+    /* Nobody waits for a zombie whose parent is the idle task or gone: its slot can be used again */
+    for (I64 i = 1; i < MAX_TASKS && slot < 0; ++i) {
+        if (g_tasks[i].state != TASK_ZOMBIE) continue;
+        CTask *p = TaskGetByPid(g_tasks[i].ppid);
+        if (!p || p->pid == 0 || p->state == TASK_ZOMBIE) slot = i;
+    }
+    if (slot < 0) return -K_EAGAIN; /* Process table full */
 
     CTask *t = &g_tasks[slot];
     MemSet(t, 0, sizeof(CTask));
@@ -134,17 +140,13 @@ I64 TaskSpawn(const U8 *name, TaskEntryFn fn, U0 *arg, I64 ppid) {
     t->sleep_until_ms = 0;
     t->ticks_used = 0;
     t->priority = 10;
-    t->uid = (ppid == 0) ? 0 : g_tasks[ppid].uid;
-    t->gid = (ppid == 0) ? 0 : g_tasks[ppid].gid;
+    t->uid = parent->uid;
+    t->gid = parent->gid;
     t->entry_fn = fn;
     t->entry_arg = arg;
 
     /* Copy CWD from parent */
-    if (ppid >= 0 && ppid < MAX_TASKS && g_tasks[ppid].state != TASK_UNUSED) {
-        StrNCpy(t->cwd, g_tasks[ppid].cwd, MAX_PATH_LEN - 1);
-    } else {
-        StrCpy(t->cwd, "/");
-    }
+    StrNCpy(t->cwd, parent->cwd, MAX_PATH_LEN - 1);
 
     /* Initialize FD table: stdin, stdout, stderr -> /dev/tty */
     for (I64 f = 0; f < MAX_FDS; ++f) {
@@ -175,52 +177,63 @@ U0 TaskExit(I64 exit_code) {
     }
 }
 
-I64 TaskWaitPid(I64 pid, I64 *status) {
-    if (pid <= 0 || pid >= MAX_TASKS) return -1;
-    CTask *child = &g_tasks[pid];
-    if (child->state == TASK_UNUSED) return -1;
-
-    /* Loop until child becomes zombie */
-    while (child->state != TASK_ZOMBIE && child->state != TASK_UNUSED) {
-        /* Run child task if ready */
-        if (child->state == TASK_READY || child->state == TASK_RUNNING) {
-            if (child->entry_fn) {
-                I64 prev = g_current_pid;
-                g_current_pid = child->pid;
-                child->state = TASK_RUNNING;
-                I64 code = child->entry_fn(child->entry_arg);
-                TaskExit(code);
-                g_current_pid = prev;
-                break;
-            }
-        }
-        SleepMs(1);
-    }
-
-    if (child->state == TASK_ZOMBIE) {
-        if (status) *status = child->exit_code;
-        I64 reaped_pid = child->pid;
-        child->state = TASK_UNUSED; /* Free slot */
-        return reaped_pid;
-    }
-    return -1;
+/* Ends a task that has no code of its own to run (a shell job) with the given status. */
+U0 TaskFinish(I64 pid, I64 exit_code) {
+    CTask *t = TaskGetByPid(pid);
+    if (!t || pid <= 1 || t->state == TASK_ZOMBIE) return;
+    I64 prev = g_current_pid;
+    g_current_pid = pid;
+    TaskExit(exit_code);
+    g_current_pid = prev;
 }
 
-I64 TaskKill(I64 pid, I64 sig) {
-    if (pid <= 0 || pid >= MAX_TASKS) return -1;
-    CTask *t = &g_tasks[pid];
-    if (t->state == TASK_UNUSED) return -1;
+/*
+ * Waits for a child and frees its process-table slot. There is no preemption: this is where a child that has not
+ * run yet runs, from start to end. A child without code to run that has not exited can never exit by itself, so
+ * waiting for it is refused instead of hanging the system.
+ */
+I64 TaskWaitPid(I64 pid, I64 *status) {
+    CTask *child = TaskGetByPid(pid);
+    if (!child || pid == 0 || pid == g_current_pid) return -K_ECHILD;
 
-    if (sig == SIGKILL || sig == SIGTERM || sig == SIGINT) {
-        t->state = TASK_ZOMBIE;
-        t->exit_code = 128 + sig;
-        for (I64 f = 0; f < MAX_FDS; ++f) {
-            if (t->fd_table[f] >= 0) {
-                VFSClose(t->fd_table[f]);
-                t->fd_table[f] = -1;
-            }
-        }
+    if (child->state != TASK_ZOMBIE) {
+        if (child->state == TASK_STOPPED || !child->entry_fn) return -K_EAGAIN;
+        I64 prev = g_current_pid;
+        g_current_pid = child->pid;
+        child->state = TASK_RUNNING;
+        I64 code = child->entry_fn(child->entry_arg);
+        if (child->state != TASK_ZOMBIE) TaskExit(code); /* it may have called exit, or been killed */
+        g_current_pid = prev;
+    }
+    if (status) *status = child->exit_code;
+    child->state = TASK_UNUSED;
+    return pid;
+}
+
+/* The default action of a signal; tasks cannot install handlers. */
+I64 TaskKill(I64 pid, I64 sig) {
+    if (sig < 0 || sig > K_NSIG) return -K_EINVAL;
+    CTask *t = TaskGetByPid(pid);
+    if (!t || pid == 0) return -K_ESRCH;
+    if (sig == 0 || t->state == TASK_ZOMBIE) return 0;
+    if (pid == 1) return 0; /* init, the shell itself, ignores signals, as on Linux */
+
+    if (sig == K_SIGCHLD) return 0;
+    if (sig == K_SIGCONT) {
+        if (t->state == TASK_STOPPED) t->state = TASK_READY;
         return 0;
+    }
+    if (sig == K_SIGSTOP || sig == K_SIGTSTP) {
+        t->state = TASK_STOPPED;
+        return 0;
+    }
+    t->state = TASK_ZOMBIE;
+    t->exit_code = 128 + sig;
+    for (I64 f = 0; f < MAX_FDS; ++f) {
+        if (t->fd_table[f] >= 0) {
+            VFSClose(t->fd_table[f]);
+            t->fd_table[f] = -1;
+        }
     }
     return 0;
 }
@@ -255,18 +268,26 @@ class CJob {
 static CJob g_jobs[MAX_JOBS];
 static I64 g_next_job_id = 1;
 
+U0 JobRemove(I64 job_id);
+
+/* Adds a job; when the list is full the oldest finished one makes room. */
 I64 JobAdd(I64 pid, const char *comm) {
-    for (I64 i = 0; i < MAX_JOBS; ++i) {
-        if (!g_jobs[i].active) {
-            g_jobs[i].job_id = g_next_job_id++;
-            g_jobs[i].pid = pid;
-            strncpy(g_jobs[i].comm, comm ? comm : "command", sizeof(g_jobs[i].comm) - 1);
-            g_jobs[i].status = JOB_RUNNING;
-            g_jobs[i].active = TRUE;
-            return g_jobs[i].job_id;
-        }
+    I64 slot = -1, oldest = -1;
+    for (I64 i = MAX_JOBS - 1; i >= 0; --i) {
+        if (!g_jobs[i].active) slot = i;
+        else if (g_jobs[i].status == JOB_DONE && (oldest < 0 || g_jobs[i].job_id < g_jobs[oldest].job_id)) oldest = i;
     }
-    return -1;
+    if (slot < 0 && oldest >= 0) {
+        slot = oldest;
+        JobRemove(g_jobs[oldest].job_id);
+    }
+    if (slot < 0) return -1;
+    g_jobs[slot].job_id = g_next_job_id++;
+    g_jobs[slot].pid = pid;
+    snprintf(g_jobs[slot].comm, sizeof(g_jobs[slot].comm), "%s", comm ? comm : "command");
+    g_jobs[slot].status = JOB_RUNNING;
+    g_jobs[slot].active = TRUE;
+    return g_jobs[slot].job_id;
 }
 
 CJob *JobGet(I64 job_id) {
@@ -278,12 +299,19 @@ CJob *JobGet(I64 job_id) {
     return NULL;
 }
 
+/* Takes a job off the list, and its finished task out of the process table. */
 U0 JobRemove(I64 job_id) {
+    CJob *j = JobGet(job_id);
+    if (!j) return;
+    j->active = FALSE;
+    CTask *t = TaskGetByPid(j->pid);
+    if (t && t->state == TASK_ZOMBIE) t->state = TASK_UNUSED;
+}
+
+/* Removes the finished jobs, once they have been listed. */
+U0 JobForgetDone() {
     for (I64 i = 0; i < MAX_JOBS; ++i) {
-        if (g_jobs[i].active && g_jobs[i].job_id == job_id) {
-            g_jobs[i].active = FALSE;
-            return;
-        }
+        if (g_jobs[i].active && g_jobs[i].status == JOB_DONE) JobRemove(g_jobs[i].job_id);
     }
 }
 
@@ -302,7 +330,7 @@ I64 JobFormatList(char *out_buf, I64 max_len) {
             const char *st_str = (g_jobs[i].status == JOB_RUNNING) ? "Running" :
                                  (g_jobs[i].status == JOB_STOPPED) ? "Stopped" : "Done";
 
-            offset += snprintf(out_buf + offset, max_len - offset,
+            offset += BufPrint(out_buf, offset, max_len,
                                "[%lld]+  %-9s %s &\n",
                                (long long)g_jobs[i].job_id,
                                st_str,
@@ -330,13 +358,13 @@ static CCronEntry g_cron_entries[MAX_CRON_JOBS];
 static I64 g_next_cron_id = 1;
 
 I64 CronAdd(I64 interval_sec, const char *cmd) {
-    if (interval_sec <= 0 || !cmd || !*cmd) return -1;
+    if (interval_sec <= 0 || !cmd || !*cmd || strlen(cmd) >= sizeof(g_cron_entries[0].cmd)) return -1;
     for (I64 i = 0; i < MAX_CRON_JOBS; ++i) {
         if (!g_cron_entries[i].active) {
             g_cron_entries[i].id = g_next_cron_id++;
             g_cron_entries[i].interval_sec = interval_sec;
             g_cron_entries[i].last_run_sec = KernelGetUptimeSec();
-            strncpy(g_cron_entries[i].cmd, cmd, sizeof(g_cron_entries[i].cmd) - 1);
+            snprintf(g_cron_entries[i].cmd, sizeof(g_cron_entries[i].cmd), "%s", cmd);
             g_cron_entries[i].active = TRUE;
             return g_cron_entries[i].id;
         }
@@ -347,13 +375,13 @@ I64 CronAdd(I64 interval_sec, const char *cmd) {
 I64 CronList(char *out_buf, I64 max_len) {
     if (!out_buf || max_len <= 0) return 0;
     I64 offset = 0;
-    offset += snprintf(out_buf + offset, max_len - offset,
+    offset += BufPrint(out_buf, offset, max_len,
         "\033[93mID  INTERVAL(s)  LAST_RUN(s)  COMMAND\033[0m\n"
         "-----------------------------------------\n");
 
     for (I64 i = 0; i < MAX_CRON_JOBS; ++i) {
         if (g_cron_entries[i].active) {
-            offset += snprintf(out_buf + offset, max_len - offset,
+            offset += BufPrint(out_buf, offset, max_len,
                                "%-3lld %-12lld %-12lld %s\n",
                                (long long)g_cron_entries[i].id,
                                (long long)g_cron_entries[i].interval_sec,
@@ -410,7 +438,10 @@ U0 ModuleInit() {
 }
 
 I64 ModuleAdd(const char *name, I64 size, const char *author) {
-    if (!name || !*name) return -1;
+    if (!name || !*name || strlen(name) >= sizeof(g_modules[0].name)) return -1;
+    for (const char *c = name; *c; ++c) {
+        if (!isalnum((unsigned char)*c) && *c != '_' && *c != '-') return -1; /* the name goes into JSON and /proc */
+    }
     for (I64 i = 0; i < MAX_MODULES; ++i) {
         if (g_modules[i].loaded && strcmp(g_modules[i].name, name) == 0) {
             return -1;
@@ -450,11 +481,11 @@ I64 ModuleGetCount() {
 I64 ModuleFormatList(char *out_buf, I64 max_len) {
     if (!out_buf || max_len <= 0) return 0;
     I64 offset = 0;
-    offset += snprintf(out_buf + offset, max_len - offset,
+    offset += BufPrint(out_buf, offset, max_len,
         "Module                  Size  Used by\n");
     for (I64 i = 0; i < MAX_MODULES; ++i) {
         if (g_modules[i].loaded) {
-            offset += snprintf(out_buf + offset, max_len - offset,
+            offset += BufPrint(out_buf, offset, max_len,
                 "%-20s %6lld  %lld\n",
                 g_modules[i].name, (long long)g_modules[i].size, (long long)g_modules[i].ref_count);
             if (offset >= max_len - 128) break;
@@ -466,12 +497,12 @@ I64 ModuleFormatList(char *out_buf, I64 max_len) {
 I64 ModuleFormatJson(char *out_buf, I64 max_len) {
     if (!out_buf || max_len <= 0) return 0;
     I64 offset = 0;
-    offset += snprintf(out_buf + offset, max_len - offset,
+    offset += BufPrint(out_buf, offset, max_len,
         "{\"count\":%lld,\"modules\":[", (long long)ModuleGetCount());
     Bool first = TRUE;
     for (I64 i = 0; i < MAX_MODULES; ++i) {
         if (g_modules[i].loaded) {
-            offset += snprintf(out_buf + offset, max_len - offset,
+            offset += BufPrint(out_buf, offset, max_len,
                 "%s{\"name\":\"%s\",\"size\":%lld,\"ref_count\":%lld,\"author\":\"%s\"}",
                 first ? "" : ",",
                 g_modules[i].name,
@@ -482,7 +513,7 @@ I64 ModuleFormatJson(char *out_buf, I64 max_len) {
             if (offset >= max_len - 128) break;
         }
     }
-    offset += snprintf(out_buf + offset, max_len - offset, "]}\n");
+    offset += BufPrint(out_buf, offset, max_len, "]}\n");
     return offset;
 }
 
@@ -491,7 +522,7 @@ I64 ModuleFormatProc(char *out_buf, I64 max_len) {
     I64 offset = 0;
     for (I64 i = 0; i < MAX_MODULES; ++i) {
         if (g_modules[i].loaded) {
-            offset += snprintf(out_buf + offset, max_len - offset,
+            offset += BufPrint(out_buf, offset, max_len,
                 "%s %lld %lld - Live 0x0000000000000000\n",
                 g_modules[i].name, (long long)g_modules[i].size, (long long)g_modules[i].ref_count);
             if (offset >= max_len - 128) break;
@@ -500,15 +531,20 @@ I64 ModuleFormatProc(char *out_buf, I64 max_len) {
     return offset;
 }
 
+static I64 PSTreeLevel(char *out_buf, I64 offset, I64 max_len, I64 parent, I64 depth) {
+    for (I64 i = 1; i < MAX_TASKS; ++i) {
+        if (g_tasks[i].state == TASK_UNUSED || g_tasks[i].ppid != parent || offset >= max_len - 128) continue;
+        offset += BufPrint(out_buf, offset, max_len, "%*s%s%s(%lld)\n", (int)(depth * 2), "",
+                           depth ? "`-" : "", (const char*)g_tasks[i].comm, (long long)i);
+        if (depth < MAX_TASKS) offset = PSTreeLevel(out_buf, offset, max_len, i, depth + 1);
+    }
+    return offset;
+}
+
 I64 PSTreeFormat(char *out_buf, I64 max_len) {
     if (!out_buf || max_len <= 0) return 0;
-    I64 offset = 0;
-    offset += snprintf(out_buf + offset, max_len - offset,
-        "init(1)───holysh(2)──┬──top(3)\n"
-        "                     ├──cron(4)\n"
-        "                     └──pstree(%lld)\n",
-        (long long)g_current_pid);
-    return offset;
+    out_buf[0] = '\0';
+    return PSTreeLevel(out_buf, 0, max_len, 0, 0);
 }
 
 U0 TaskInit() {
