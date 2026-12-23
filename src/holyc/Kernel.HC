@@ -40,7 +40,7 @@ static const char g_init_motd[] =
     "                     \033[93m__/ |                           \033[0m\n"
     "                    \033[93m|___/                            \033[0m\n"
     " =======================================================\n"
-    "  \033[96mHolyC Unix Kernel & Terminal Operating System (v0.3.1)\033[0m\n"
+    "  \033[96mHolyC Unix Kernel & Terminal Operating System (v0.4.0)\033[0m\n"
     "  \033[92mTerry A. Davis Memorial Edition - God's Chosen System\033[0m\n"
     " =======================================================\n"
     "\n"
@@ -62,7 +62,7 @@ static const char g_init_passwd[] =
 
 static const char g_init_os_release[] =
     "NAME=\"HolyC-Unix\"\n"
-    "VERSION=\"0.3.1-holyc (TerryDavis)\"\n"
+    "VERSION=\"0.4.0-holyc (TerryDavis)\"\n"
     "ID=holyc-unix\n"
     "PRETTY_NAME=\"HolyC Unix Terminal Operating System\"\n"
     "ANSI_COLOR=\"1;34\"\n"
@@ -175,7 +175,7 @@ I64 InitProcessTask(U0 *arg) {
 }
 
 U0 KernelBoot() {
-    KLog("[0.000000] HolyC Unix Kernel v0.3.1 (Terry Davis Memorial Edition) booting\n");
+    KLog("[0.000000] HolyC Unix Kernel v0.4.0 (Terry Davis Memorial Edition) booting\n");
     KLog("[0.001000] Initializing TempleOS 64-bit flat memory subsystem...\n");
     KLog("[0.002000] Mounting root Virtual File System (VFS)...\n");
     VFSInit();

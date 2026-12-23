@@ -891,7 +891,7 @@ U0 ShellCmdUname(I64 argc, char **argv) {
                       "\"version\":\"%s\",\"machine\":\"x86_64\",\"os\":\"GNU/TempleOS\"}\n",
                       g_sysctl_hostname, HOLYNIX_KERNEL_RELEASE, HOLYNIX_VERSION);
     } else if (all) {
-        ShellPrintOut("HolyC-Unix %s %s Darwin arm64 HolyC-Compiler-v0.3.1 GNU/TempleOS\n",
+        ShellPrintOut("HolyC-Unix %s %s Darwin arm64 HolyC-Compiler-v0.4.0 GNU/TempleOS\n",
                       g_sysctl_hostname, HOLYNIX_KERNEL_RELEASE);
     } else {
         ShellPrintOut("HolyC-Unix\n");

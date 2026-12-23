@@ -7,8 +7,8 @@
 #define TYPES_HC
 
 /* System Version */
-#define HOLYNIX_VERSION        "0.3.1"
-#define HOLYNIX_KERNEL_RELEASE "0.3.1-holyc"
+#define HOLYNIX_VERSION        "0.4.0"
+#define HOLYNIX_KERNEL_RELEASE "0.4.0-holyc"
 
 /* System Limits */
 #define MAX_TASKS          64

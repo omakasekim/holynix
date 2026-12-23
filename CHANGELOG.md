@@ -13,7 +13,7 @@ All notable changes to HolyNix (`holy_unix` and `holyc`) are documented in this 
 
 ### Changed
 - `poke`, `peek` and `memdump` work on a simulated 1 MiB of RAM.
-- `passwd`, `stty raw`, `sync` and `fork` say what they do not do instead of claiming success. `hcbench` measures; before, it printed invented numbers.
+- `passwd`, `stty raw`, `sync` and `fork` say what they do not do instead of claiming success. `hcbench` measures; before, it printed invented numbers. `linecnt` no longer lists made-up line counts per subsystem.
 - Files hold up to 64 MiB in total and pipes 16 MiB; words, lines and variables are no longer cut at fixed lengths.
 - The README no longer calls HolyNix a microkernel, POSIX compliant or ring 0, and has a section on what it does not protect against.
 

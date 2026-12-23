@@ -2,7 +2,7 @@
 
 [![HolyNix CI](https://github.com/omakasekim/holynix/actions/workflows/ci.yml/badge.svg)](https://github.com/omakasekim/holynix/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![HolyC: v0.3.1](https://img.shields.io/badge/HolyC-v0.3.1-blue.svg)](https://github.com/omakasekim/holynix)
+[![HolyC: v0.4.0](https://img.shields.io/badge/HolyC-v0.4.0-blue.svg)](https://github.com/omakasekim/holynix)
 
 > *"An idiot admires complexity, a genius admires simplicity."* — **Terry A. Davis**
 
@@ -124,7 +124,7 @@ It runs in any terminal. It is not a kernel for real hardware: there is no boot 
 - **It has the rights of the user who started it.** Its own commands reach host files only through the script and `--disk` arguments, but a program compiled with `tools/holyc` is an ordinary native program: run only code you trust.
 - **Tasks do not run at the same time.** There is no preemption, and `fork` always fails with `ENOSYS`.
 - **A `--disk` file is written by `sync` and at exit.** What changed after the last `sync` is lost if the program is killed. The file is not encrypted.
-- **It follows `sh` closely, not completely.** The parts of a pipeline run in one shell, so a variable set in one is still set afterwards.
+- **It follows `sh` closely, not completely.** The parts of a pipeline run in one shell, so a variable set in one is still set afterwards. There is no `printf`, no subshell `( )` and no `set`.
 - **HolyC differs from TempleOS.** Operators have C's precedence. The interpreter (`holyc`, `-e`) treats every integer as `I64`; compiled programs use the declared types, and a plain number such as `2000000000` is 32 bits wide in arithmetic, as in C.
 
 ---

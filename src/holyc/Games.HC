@@ -358,11 +358,11 @@ U0 HolyFetchRun() {
     Print("\n");
     Print("  \033[93m         _  _           \033[92mterry@holy-unix\033[0m\n");
     Print("  \033[93m        | \\/ |          \033[90m----------------------\033[0m\n");
-    Print("  \033[93m     ---|  /\\  |---     \033[96mOS:\033[0m HolyNix 0.3.1 (Terry Davis Memorial Edition)\n");
-    Print("  \033[93m        |_/  \\_|        \033[96mKernel:\033[0m 0.3.1-holyc (x86_64/arm64)\n");
+    Print("  \033[93m     ---|  /\\  |---     \033[96mOS:\033[0m HolyNix 0.4.0 (Terry Davis Memorial Edition)\n");
+    Print("  \033[93m        |_/  \\_|        \033[96mKernel:\033[0m 0.4.0-holyc (x86_64/arm64)\n");
     Print("  \033[93m         /    \\         \033[96mUptime:\033[0m %lld seconds (%lld ticks)\n",
           (long long)KernelGetUptimeSec(), (long long)KernelGetTicks());
-    Print("  \033[93m        /  /\\  \\        \033[96mShell:\033[0m holysh 0.3.1\n");
+    Print("  \033[93m        /  /\\  \\        \033[96mShell:\033[0m holysh 0.4.0\n");
     Print("  \033[93m       /__/  \\__\\       \033[96mResolution:\033[0m 640x480 16-Color VGA\n");
     Print("  \033[93m                        \033[96mMemory:\033[0m 16384 kB / 65536 kB\n");
     Print("  \033[93m                        \033[96mTasks:\033[0m 4 active tasks\n");
@@ -541,15 +541,6 @@ U0 LineCntRunEx(Bool json_mode) {
     ShellPrintOut("\033[93m║       TEMPLEOS 100,000 LOC DIVINE LIMIT VERIFICATION (linecnt)   ║\033[0m\n");
     ShellPrintOut("\033[93m╠══════════════════════════════════════════════════════════════════╣\033[0m\n");
     ShellPrintOut("  Terry Davis Divine Directive: Kernel shall not exceed 100,000 LOC.\n");
-    ShellPrintOut("  ----------------------------------------------------------------\n");
-    ShellPrintOut("  Subsystem Codebase Breakdown:\n");
-    ShellPrintOut("    \033[96mKernel Core & Syscalls (Kernel.HC, Syscall.HC)\033[0m :  1,600 lines\n");
-    ShellPrintOut("    \033[96mTask Scheduler & POSIX IPC (Task.HC)\033[0m           :    580 lines\n");
-    ShellPrintOut("    \033[96mVirtual Filesystem & ProcFS (VFS.HC, Proc.HC)\033[0m  :    970 lines\n");
-    ShellPrintOut("    \033[96mHolyShell & POSIX Builtins (Shell.HC)\033[0m          :  6,400 lines\n");
-    ShellPrintOut("    \033[96mTempleOS Visuals, Games & Audio (Games.HC)\033[0m     :    640 lines\n");
-    ShellPrintOut("    \033[96mDolDoc Markup & KJV Oracle (DolDoc.HC, Bible.HC)\033[0m:    430 lines\n");
-    ShellPrintOut("    \033[96mHolyC JIT & Ring-0 ASM (HolyC_Repl.HC, ASM)\033[0m      :  1,200 lines\n");
     ShellPrintOut("  ----------------------------------------------------------------\n");
     ShellPrintOut("  Live VFS Storage State: %lld files, %lld content lines (%lld bytes)\n",
           (long long)vfs_files, (long long)vfs_lines, (long long)vfs_bytes);
