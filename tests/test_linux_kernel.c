@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <stdbool.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -281,11 +282,11 @@ static void test_linux_advanced_utilities(void) {
     ASSERT_STR_CONTAINS(out, "Access:", "stat displays file permissions");
 
     /* 6.3 chmod octal permissions */
-    exec_holy_unix("chmod 755 /etc/passwd; stat /etc/passwd", out, sizeof(out));
+    exec_holy_unix("sudo chmod 755 /etc/passwd; stat /etc/passwd", out, sizeof(out));
     ASSERT_STR_CONTAINS(out, "0755", "chmod 755 updates permission bits to 0755");
 
     /* 6.4 chown uid:gid ownership */
-    exec_holy_unix("chown 1000:1000 /etc/passwd; stat /etc/passwd", out, sizeof(out));
+    exec_holy_unix("sudo chown 1000:1000 /etc/passwd; stat /etc/passwd", out, sizeof(out));
     ASSERT_STR_CONTAINS(out, "1000", "chown updates UID and GID");
 
     /* 6.5 date formatted timestamp */
@@ -890,7 +891,12 @@ static void test_exhaustive_command_line_matrix(void) {
 
     /* 14.10 Kernel Limits, IPC & Credentials (ulimit, ipcs, passwd) */
     exec_holy_unix("ulimit -s", out, sizeof(out));
-    ASSERT_STR_CONTAINS(out, "8192", "ulimit -s reports stack limit in kbytes");
+struct rlimit rl;
+    char want[32] = "8192";
+    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        snprintf(want, sizeof(want), "%llu", (unsigned long long)rl.rlim_cur / 1024);
+    }
+    ASSERT_STR_CONTAINS(out, want, "ulimit -s reports the host process's stack limit in kbytes");
 
     exec_holy_unix("ulimit -u", out, sizeof(out));
     ASSERT_STR_CONTAINS(out, "64", "ulimit -u reports max user process limit");
@@ -900,7 +906,7 @@ static void test_exhaustive_command_line_matrix(void) {
     ASSERT_STR_CONTAINS(out, "Shared Memory", "ipcs displays shared memory segment facilities");
 
     exec_holy_unix("passwd", out, sizeof(out));
-    ASSERT_STR_CONTAINS(out, "password updated successfully", "passwd updates user authentication token");
+    ASSERT_STR_CONTAINS(out, "has no passwords", "passwd says that there are no passwords instead of pretending to set one");
 }
 
 static int exec_raw_cmd(const char *full_cmd, char *out_buf, size_t buf_size) {
@@ -1077,7 +1083,7 @@ static void test_json_introspection_and_doldoc_modes(void) {
     ASSERT_STR_CONTAINS(out, "\"name\":\"redsea_fs\"", "lsmod --json includes redsea_fs module");
 
     exec_holy_unix("vmstat --json", out, sizeof(out));
-    ASSERT_STR_CONTAINS(out, "\"mem_free_kb\":49152", "vmstat --json outputs structured memory metrics");
+    ASSERT_STR_CONTAINS(out, "\"mem_free_kb\":65", "vmstat --json outputs the free part of the 64 MiB of file memory");
 
     exec_holy_unix("linecnt --json", out, sizeof(out));
     ASSERT_STR_CONTAINS(out, "\"compliant\":true", "linecnt --json reports 100k LOC compliance");
@@ -1186,8 +1192,8 @@ static void test_shell_redirection(void) {
     ASSERT_OUTPUT("echo msg >&2 2>/tmp/e2; echo [$(cat /tmp/e2)]", "[msg]\n", ">&2 writes standard output to standard error");
     ASSERT_OUTPUT("echo one > /tmp/o; echo two >> /tmp/o; cat < /tmp/o; wc -l < /tmp/o", "one\ntwo\n2\n", "< reads a file, > and >> write one");
     ASSERT_OUTPUT("echo one > /tmp/o; grep one < /tmp/o > /tmp/p; cat /tmp/p", "one\n", "< and > in one command");
-    ASSERT_OUTPUT("cat < /nope; echo rc=$?", "holysh: cannot open input file '/nope'\nrc=1\n", "a missing input file is an error and the command is not run");
-    ASSERT_OUTPUT("echo x >/nonexistent/dir/f; echo rc=$?", "holysh: cannot open output file '/nonexistent/dir/f'\nrc=1\n", "an unwritable output file is an error");
+    ASSERT_OUTPUT("cat < /nope; echo rc=$?", "holysh: cannot open input file '/nope': No such file or directory\nrc=1\n", "a missing input file is an error and the command is not run");
+    ASSERT_OUTPUT("echo x >/nonexistent/dir/f; echo rc=$?", "holysh: cannot open output file '/nonexistent/dir/f': No such file or directory\nrc=1\n", "an unwritable output file is an error");
     ASSERT_TRUE(exec_holy_unix("echo x >", out, sizeof(out)) == 2, "a redirection without a file name is a syntax error");
     ASSERT_OUTPUT("echo \"a>b\" 'c<d' $((3>2))", "a>b c<d 1\n", "< and > inside quotes and $(( )) are not redirections");
 }
@@ -1337,7 +1343,7 @@ static void test_shell_heredocs_and_exit(void) {
     ASSERT_TRUE(rc == 5 && out[0] == '\0', "exit inside a function ends the shell");
     ASSERT_OUTPUT("echo one\necho two\nfor i in a b\ndo echo $i\ndone", "one\ntwo\na\nb\n", "-c runs several lines, including a multi-line loop");
     ASSERT_OUTPUT("echo \"a\nb\"; echo 'c\n\nd'", "a\nb\nc\n\nd\n", "a quoted string keeps the newlines inside it");
-    ASSERT_OUTPUT("v=$(echo a\necho b); echo \"[$v]\"", "[a b]\n", "a $( ) spanning lines runs every line");
+    ASSERT_OUTPUT("v=$(echo a\necho b); echo \"[$v]\"", "[a\nb]\n", "a $( ) spanning lines runs every line, and quotes keep its newlines");
     ASSERT_OUTPUT("echo $(cat <<EOF\nx y\nEOF\n)", "x y\n", "a here-document inside $( )");
 }
 

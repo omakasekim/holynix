@@ -26,6 +26,16 @@ test: bin/holy_unix tests/test_linux_kernel
 	./bin/holy_unix --test
 	@echo "==> Running Linux / POSIX Compliance TDD Test Suite..."
 	./tests/test_linux_kernel
+	@echo "==> Running Regression Tests..."
+	python3 tests/test_regressions.py bin/holy_unix
+
+# The same system with AddressSanitizer and UBSan, under the regression tests and a minute of random input
+bin/holy_unix_san: bin/holy_unix
+	CC="$(CC) -g -fsanitize=address,undefined -fno-sanitize-recover=all" $(HOLYC) src/holyc/Kernel.HC -Isrc/holyc -o bin/holy_unix_san
+
+sanitize: bin/holy_unix_san
+	python3 tests/test_regressions.py bin/holy_unix_san
+	python3 tests/fuzz.py bin/holy_unix_san 60
 
 run: bin/holy_unix
 	@./bin/holy_unix
@@ -33,4 +43,4 @@ run: bin/holy_unix
 clean:
 	rm -rf bin tools/holyc tests/test_linux_kernel out.o a.out /tmp/holyc_*
 
-.PHONY: all test run clean
+.PHONY: all test sanitize run clean
