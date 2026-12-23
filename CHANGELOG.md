@@ -2,6 +2,28 @@
 
 All notable changes to HolyNix (`holy_unix` and `holyc`) are documented in this file.
 
+## Unreleased
+
+### Added
+- `holy_unix --disk FILE` keeps the file system and the command history between sessions. A damaged disk file is refused and left as it is.
+- Shell: file name patterns, `~`, `read`, and loops, `if` and `case` in pipelines or with redirections (`while read l; do ...; done < file`). `cp -r`, `rm -r -f`, `mkdir -p`, regular expressions in `grep` and `sed`, more `test` operators, and a real `ls -l`.
+- Ctrl+C stops the running command (status 130).
+- HolyC interpreter: blocks over several lines and `&= |= ^= <<= >>=`; errors give exit status 1.
+- `make sanitize`, 101 regression tests (part of `make test`, needs `python3`) and a fuzzer that also compares HolyNix with `/bin/sh` and interpreted HolyC with compiled HolyC.
+
+### Changed
+- `poke`, `peek` and `memdump` work on a simulated 1 MiB of RAM.
+- `passwd`, `stty raw`, `sync` and `fork` say what they do not do instead of claiming success. `hcbench` measures; before, it printed invented numbers.
+- Files hold up to 64 MiB in total and pipes 16 MiB; words, lines and variables are no longer cut at fixed lengths.
+- The README no longer calls HolyNix a microkernel, POSIX compliant or ring 0, and has a section on what it does not protect against.
+
+### Fixed
+- Crashes and memory errors from long words, paths and host names, bad descriptors and lengths, and damaged tar and RedSea images.
+- Files removed while open, reused inodes, full disks and over-long names gave wrong data or silent loss; they now give an error.
+- `chmod`, `chown`, reading and writing did not always check the owner, the permissions or the directories on the path.
+- Compiled HolyC printed `I64` values above 32 bits wrongly with `%d`, and `tools/holyc` worked only from the project folder.
+- Endless loops in the HolyC interpreter stop after 1,000,000 steps.
+
 ## [0.3.1] - 2026-12-22
 
 ### Fixed

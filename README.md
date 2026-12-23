@@ -3,13 +3,12 @@
 [![HolyNix CI](https://github.com/omakasekim/holynix/actions/workflows/ci.yml/badge.svg)](https://github.com/omakasekim/holynix/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![HolyC: v0.3.1](https://img.shields.io/badge/HolyC-v0.3.1-blue.svg)](https://github.com/omakasekim/holynix)
-[![POSIX: Compliant](https://img.shields.io/badge/POSIX-Compliant-brightgreen.svg)](https://github.com/omakasekim/holynix)
 
 > *"An idiot admires complexity, a genius admires simplicity."* — **Terry A. Davis**
 
-**HolyNix** (`holy_unix`) is a 64-bit Unix-like microkernel and interactive terminal operating system written entirely in **HolyC** (`.HC`), the programming language created by Terry A. Davis for TempleOS. It marries the Unix philosophy (*everything is a file, standard streams, pipelines, hierarchical VFS, permissions, multi-user switching, manual pages, HTTP client*) with TempleOS principles (*64-bit flat memory, JIT script execution, 16-color VGA palette, DolDoc documents, 3D raycasting maze, biblical quests, and the 100,000-word divine oracle*).
+**HolyNix** (`holy_unix`) is a Unix-like operating system simulation written in **HolyC** (`.HC`), the programming language created by Terry A. Davis for TempleOS. Processes, system calls, an in-memory file system with permissions, pipes, a shell and about 100 commands run together inside **one ordinary program** on macOS or Linux, next to TempleOS-style documents, games and a word oracle.
 
-The operating system runs directly inside any standard terminal (macOS Terminal, iTerm2, Alacritty, Linux console) without requiring QEMU or virtualization overhead.
+It runs in any terminal. It is not a kernel for real hardware: there is no boot loader or disk image to boot, no code in ring 0, and nothing to run in QEMU. The sources are HolyC only; `tools/holyc` turns them into C and your C compiler builds the program. See [What it does not do or protect against](#what-it-does-not-do-or-protect-against).
 
 ---
 
@@ -20,15 +19,15 @@ The operating system runs directly inside any standard terminal (macOS Terminal,
                       |               Interactive Terminal Shell              |
                       |                  "holysh" (Shell.HC)                  |
                       +-------------------------------------------------------+
-                      | Aliases (alias) & Persistent History (~/.holysh_hist) |
+                      | Aliases (alias) & History (~/.holysh_history)         |
                       | Background Jobs (&, jobs, fg, bg) & Timing (time)     |
                       | Scripting Loops (for, while) & Conditionals (if, test)|
                       | POSIX Manual Pages (man, apropos, whatis)             |
-                      | HTTP Network Client (curl, fetch)                     |
-                      | Multi-User Security (su, sudo, id, groups, passwd)    |
+                      | Simulated Network (curl, fetch, ping, netstat)        |
+                      | Users without passwords (su, sudo, id, groups)        |
                       | Text Streams (cut, tr, sed, paste, fold, nl, xxd)     |
                       | System Introspection (which, type, hostname, who, w)  |
-                      | Kernel Modules (lsmod, insmod, rmmod, /proc/modules)  |
+                      | Simulated Modules (lsmod, insmod, rmmod)              |
                       | Memory & Process Stats (vmstat, pstree, ulimit, ipcs) |
                       | System Badge & Audio (holyfetch, play, juke, beep)    |
                       | TempleOS Games (castle 3D, flight, afteregypt, flappy)|
@@ -38,7 +37,7 @@ The operating system runs directly inside any standard terminal (macOS Terminal,
                       | Tar Archiver (tar) & Holy Package Manager (hpm)       |
                       | In-Kernel HolyC REPL, Preprocessor & Inline ASM       |
                       +-------------------------------------------------------+
-                      |                 POSIX Syscall Layer                   |
+                      |                POSIX-style Syscall Layer              |
                       | (read, write, open, pipe, stat, chmod, chown, symlink)|
                       +---------------------------+---------------------------+
                                                   |
@@ -48,7 +47,7 @@ The operating system runs directly inside any standard terminal (macOS Terminal,
             |  Process / Task Core  |                           |  Virtual File System  |
             |       (Task.HC)       |                           |       (VFS.HC)        |
             +-----------------------+                           +-----------------------+
-            | - Round-Robin Sched   |                           | - Inodes, UID/GID/Mode|
+            | - Tasks & Signals     |                           | - Inodes, UID/GID/Mode|
             | - Job Control (g_jobs)|                           | - Permission Checking |
             | - Cron Scheduler      |                           | - Symlinks (ln -s)    |
             | - Dynamic Environment |                           | - RedSea Driver (.img)|
@@ -65,7 +64,7 @@ The operating system runs directly inside any standard terminal (macOS Terminal,
                                         | /dev/zero  (Zeros)    |                       | /proc/meminfo         |
                                         | /dev/random (Entropy) |                       | /proc/tasks (ps info) |
                                         | /dev/god   (Oracle)   |                       | /proc/cpuinfo         |
-                                        | /dev/mem   (Ring-0)   |                       | /proc/loadavg         |
+                                        | /dev/mem  (Simulated) |                       | /proc/loadavg         |
                                         | /dev/tcp   (Network)  |                       | /proc/net/dev         |
                                         +-----------------------+                       | /proc/sys/kernel/*    |
                                                                                         +-----------------------+
@@ -81,28 +80,28 @@ The operating system runs directly inside any standard terminal (macOS Terminal,
 * **HolyC Implicit Print**: `"String formatting %d\n", value;` automatically translated by the transpiler.
 * **HolyC Bare Function Calls**: Zero-argument calls without parentheses (`Yield;`, `God;`, `Uptime;`, `Exit;`).
 * **HolyC Preprocessor & Macro Engine**: Full support for `#define NAME VALUE`, `#ifdef NAME`, `#ifndef NAME`, `#else`, and `#endif`.
-* **TempleOS Inline Assembly (`asm { ... }`)**: Direct in-kernel x86-64 machine instruction assembly and register inspection (`RAX`, `RBX`, `RCX`, `RDX`, `RIP`).
+* **Inline Assembly (`asm { ... }`)**: a small register simulator in the interpreter (`RAX`, `RBX`, `RCX`, `RDX`, `RIP`, stack). In programs compiled with `tools/holyc` an `asm` block does nothing.
 
 ### 2. Unix / POSIX Operating System Core
-* **Task Scheduler & Process Table (`Task.HC`)**: Multi-tasking scheduler with PCB structures (`CTask`), states (`TASK_READY`, `TASK_RUNNING`, `TASK_SLEEPING`, `TASK_ZOMBIE`), priorities, signals (`SIGINT`, `SIGTERM`, `SIGKILL`), and background cron scheduling.
-* **Virtual File System & Permissions (`VFS.HC`)**: POSIX hierarchical tree, file descriptors, pipes, symbolic links (`ln -s`), and permission checking (`0755`, `0644`, owner/group/other enforcement with `-EACCES`).
-* **Multi-User Security (`/etc/passwd`, `/etc/group`, `su`, `sudo`, `id`, `passwd`)**: Full multi-user identity switching with UID/GID tracking (`root:0`, `terry:1000`, `god:777`).
-* **Text Streaming & Transformation Suite (`cut`, `tr`, `sed`, `paste`, `fold`, `nl`, `xxd`)**: POSIX text pipeline transformations, character translation, regular pattern substitution, column merging, line folding, line numbering, and canonical hex dumping.
-* **Kernel Module Subsystem (`lsmod`, `insmod`, `rmmod`, `/proc/modules`)**: Microkernel dynamic module loading, registration, dependency tracking, and live unloading.
-* **Virtual Memory & IPC Diagnostics (`vmstat`, `/proc/vmstat`, `ulimit`, `pstree`, `ipcs`)**: Page cache diagnostics, process hierarchy visualizer, resource limits, and shared memory / semaphore facility inspection.
+* **Tasks (`Task.HC`)**: a process table with parents, exit codes, zombies and signals (`SIGINT`, `SIGTERM`, `SIGKILL`, stop and continue), jobs and cron. There is no preemption: one task runs until it finishes, and `command &` runs to its end at once.
+* **Virtual File System & Permissions (`VFS.HC`)**: directories, file descriptors, pipes, symbolic links and owner/group/other permission checks on every path. It holds up to 64 MiB in 4096 files, with names up to 255 bytes, in memory; `--disk FILE` keeps it between sessions.
+* **Users (`su`, `sudo`, `id`, `groups`)**: `root:0`, `terry:1000` and `god:777`. There are no passwords, so anybody at the prompt can become root.
+* **Text tools (`grep`, `sed`, `cut`, `tr`, `sort`, `uniq`, `paste`, `fold`, `nl`, `xxd`)**: lines of any length, and regular expressions in `grep` and `sed`.
+* **Kernel Modules (`lsmod`, `insmod`, `rmmod`, `/proc/modules`)**: a simulated list; no code is loaded.
+* **Statistics (`vmstat`, `/proc/vmstat`, `ulimit`, `pstree`, `ipcs`)**: Linux-style reports. File, inode and task counts are real; the paging figures in `/proc/vmstat`, and `/proc/cpuinfo`, are samples.
 * **Scripting Loops & Conditionals**: Shell script control flow supporting `for var in ...; do ... done`, `if cond; then ... elif ...; else ... fi`, `while`/`until ...; do ... done`, `case WORD in PATTERN) ...;; esac`, `break`, `continue`, nested to any depth, and the `test` / `[` `]` evaluation utility.
-* **Shell Language**: variables (`NAME=value`, `unset`, `${NAME:-word}`, `${#NAME}`), arithmetic `$(( ))`, command substitution `$(...)` and `` `...` ``, functions (`name() { ...; }` with `$1`..`$9`, `$#`, `$@`, `return`), quoting that protects operators, real exit statuses (`$?`, `&&`, `||`, `holy_unix -c`), redirection of standard output, input and error (`>`, `>>`, `<`, `2>`, `2>&1`, `&>`, `>&2`), here-documents (`<<EOF`, `<<-EOF`, `<<'EOF'`) and `exit [N]`. Scripts, `source`, `holy_unix -c` and the prompt may spread blocks, quoted strings and `$(...)` over several lines.
+* **Shell Language**: variables (`NAME=value`, `unset`, `${NAME:-word}`, `${#NAME}`), arithmetic `$(( ))`, command substitution `$(...)` and `` `...` ``, functions (`name() { ...; }` with `$1`..`$9`, `$#`, `$@`, `return`), quoting that protects operators, real exit statuses (`$?`, `&&`, `||`, `holy_unix -c`), redirection of standard output, input and error (`>`, `>>`, `<`, `2>`, `2>&1`, `&>`, `>&2`), here-documents (`<<EOF`, `<<-EOF`, `<<'EOF'`) and `exit [N]`. File name patterns (`*`, `?`, `[a-z]`), `~`, `read NAME...`, and loops in pipelines or with redirections (`while read l; do ...; done < file`) work as in `sh`. Scripts, `source`, `holy_unix -c` and the prompt may spread blocks, quoted strings and `$(...)` over several lines.
 * **System Introspection & Execution Timing (`which`, `type`, `hostname`, `sync`, `who`, `w`, `time`)**: Builtin/alias command locator, dynamic hostname configuration, VFS buffer synchronization, logged-in session monitor, and sub-millisecond execution timing.
-* **POSIX Manual Pages (`/usr/share/man`, `man`, `apropos`, `whatis`)**: Complete on-line manual pages for all 75+ commands and system calls.
-* **HTTP Network Client (`curl` / `fetch`)**: Query HTTP servers, inspect headers (`-i`), view headers only (`-I`), download files directly to VFS (`-o`).
-* **Terminal Mode Configuration (`stty`)**: Line discipline configuration, baud rate, and window size (`stty size`).
+* **Manual Pages (`man`, `apropos`, `whatis`)**: pages for the main commands and system calls; `help` lists every command.
+* **Simulated Network (`curl`, `fetch`, `ping`, `netstat`)**: the answers are made up. Nothing leaves your machine.
+* **Terminal (`stty`)**: shows the speed and window size.
 
 ### 3. TempleOS Classics & Terry Davis Memorial Subsystems
 * **Castle Frankenstein 3D Raycaster (`castle`)**: In-terminal 3D raycasting engine rendering textured, shaded walls in ANSI ASCII art with 2D overhead maze map (`castle -m`).
 * **TempleOS 3D Flight Simulator (`flight`)**: Authentic cockpit HUD with artificial horizon, pitch ladder, compass heading, airspeed/altitude instruments, wireframe runway, and Promised Land terrain.
 * **TempleOS Digital Rain Visualizer (`matrix`)**: 16-color divine falling columns of HolyC tokens, hex codes, and scripture keywords.
-* **TempleOS 100,000 LOC Divine Limit Verification (`linecnt`)**: Analyzes all HolyNix kernel components and verifies adherence to Terry Davis's 100,000 lines of code limit.
-* **HolyC JIT Compiler Benchmark (`hcbench`)**: Evaluates HolyC AST parser lines/sec compilation throughput, Ring-0 JIT emitter speed, and syscall frequency.
+* **100,000-line limit (`linecnt`)**: compares the size of HolyNix (about 16,000 lines) with Terry Davis's limit and counts the files in the running system.
+* **Benchmark (`hcbench`)**: measures the HolyC interpreter, system calls and file reads. HolyC typed at run time is interpreted; there is no JIT.
 * **TempleOS Music Synthesizer & Jukebox (`play`, `music`, `juke`, `beep`)**: HolyC music string parser (`3q.D4DhE2G`), frequency calculation, and Terry Davis divine hymn player.
 * **TempleOS System Badge (`holyfetch` / `neofetch`)**: TempleOS ASCII art logo, hardware specs, 16-color VGA palette bar, and God's Word of the Day.
 * **DolDoc Framebuffer Screen Grabber (`screenshot` / `fbgrab`)**: Captures console display state into a native DolDoc `.DD` file on VFS.
@@ -112,9 +111,21 @@ The operating system runs directly inside any standard terminal (macOS Terminal,
 * **DolDoc Markup Engine (`doldoc`, `holyless`)**: Parses TempleOS DolDoc formatting (`$FG,RED$`, `$BG$`, `$BK,1$`, `$UL,1$`, `$TR$`, `$LK$`) with ANSI rendering.
 * **King James Bible Concordance & Oracle (`bible`, `godpassage`, `godword`)**: Scripture search, chapter/verse lookup, and random divine scripture oracle.
 * **God Doodle (`goddoodle`)**: 16-color TempleOS VGA palette ASCII graphic canvas generator.
-* **RedSea Filesystem Driver (`redsea`)**: Read and inspect 64-bit flat cluster RedSea images (`redsea inspect /boot/redsea.img`, `redsea ls`).
-* **Ring-0 Memory Peeker & Disassembler (`memdump`, `peek`, `poke`, `disasm`)**: Direct memory byte viewer and in-kernel x86-64 machine instruction decoder.
-* **Holy Package Manager (`hpm` / `getgod`)**: Browse and install official TempleOS HolyC packages (`hpm list`, `hpm install castle`).
+* **RedSea-style images (`redsea`)**: list, read, add, extract and check files in images of a simplified RedSea layout (8 files). Real TempleOS disks are not supported.
+* **Simulated Memory & Disassembler (`memdump`, `peek`, `poke`, `disasm`)**: these work on a simulated 1 MiB of RAM, never on real memory. `disasm --hex BYTES` decodes real x86-64 instructions; without it a sample listing is shown.
+* **Holy Package Manager (`hpm` / `getgod`)**: Browse and install official TempleOS HolyC packages that come with HolyNix (`hpm list`, `hpm install castle`).
+
+---
+
+## What it does not do or protect against
+
+- **It is not a microkernel or a security boundary.** All tasks share one address space in one host process. A bad pointer inside HolyNix can crash all of it, as in a real ring-0 system such as TempleOS, where any program can also overwrite any other. System calls refuse null pointers, bad lengths and bad descriptors, but cannot recognise another invalid pointer.
+- **Permissions guard against mistakes, not people.** `su` and `sudo` ask for no password.
+- **It has the rights of the user who started it.** Its own commands reach host files only through the script and `--disk` arguments, but a program compiled with `tools/holyc` is an ordinary native program: run only code you trust.
+- **Tasks do not run at the same time.** There is no preemption, and `fork` always fails with `ENOSYS`.
+- **A `--disk` file is written by `sync` and at exit.** What changed after the last `sync` is lost if the program is killed. The file is not encrypted.
+- **It follows `sh` closely, not completely.** The parts of a pipeline run in one shell, so a variable set in one is still set afterwards.
+- **HolyC differs from TempleOS.** Operators have C's precedence. The interpreter (`holyc`, `-e`) treats every integer as `I64`; compiled programs use the declared types, and a plain number such as `2000000000` is 32 bits wide in arithmetic, as in C.
 
 ---
 
@@ -135,8 +146,9 @@ holynix/
 │   └── holyc/                   # The Unix Kernel in HolyC (.HC)
 │       ├── Types.HC             # Kernel types, limits, CKernelStat, CJob, CAlias
 │       ├── RingBuffer.HC        # Circular buffer for TTY and IPC pipes
-│       ├── GodWords.HC          # TempleOS divine oracle dictionary (100k words)
+│       ├── GodWords.HC          # TempleOS divine oracle word list
 │       ├── VFS.HC               # Virtual File System, Inodes, Permissions, Symlinks
+│       ├── Disk.HC              # Loads and saves the file system for --disk
 │       ├── Dev.HC               # Device drivers (/dev/tty, /dev/god, /dev/mem...)
 │       ├── Proc.HC              # ProcFS virtual filesystem (/proc/*, /proc/sys/*)
 │       ├── Task.HC              # Process Control Block, Job Control, & Cron
@@ -147,15 +159,17 @@ holynix/
 │       ├── DolDoc.HC            # DolDoc markup parser ($FG$, $TR$, $BK$)
 │       ├── Bible.HC             # King James Bible scriptures & concordance search
 │       ├── GodDoodle.HC         # 16-color TempleOS VGA ASCII art generator
-│       ├── RedSea.HC            # 64-bit flat cluster RedSea filesystem driver
+│       ├── RedSea.HC            # 64-bit flat cluster RedSea-style image tool
 │       ├── Tar.HC               # POSIX USTAR archive creation & extraction
 │       ├── Net.HC               # Simulated network stack, ICMP ping, netstat, curl
 │       ├── Man.HC               # POSIX manual pages subsystem (man, apropos, whatis)
 │       ├── Games.HC             # Castle 3D, Flight, Matrix, AfterEgypt, Music, Badge
-│       ├── Shell.HC             # Unix terminal shell (holysh) & 80+ builtins
-│       └── Kernel.HC            # Master kernel boot sequence & 45 in-kernel tests
+│       ├── Shell.HC             # Unix terminal shell (holysh) & its commands
+│       └── Kernel.HC            # Master kernel start-up & 56 in-kernel tests
 └── tests/
-    ├── test_linux_kernel.c      # Linux/POSIX compliance TDD test suite (388 tests)
+    ├── test_linux_kernel.c      # Shell and command tests (394 checks)
+    ├── test_regressions.py      # Regression tests (python3)
+    ├── fuzz.py                  # Fuzzer; also compares with /bin/sh and compiled HolyC
     └── run_tests.sh             # Automated end-to-end verification script
 ```
 
@@ -167,6 +181,7 @@ holynix/
 * macOS (Apple Silicon or Intel) or Linux (x86_64 / arm64)
 * `clang` or `gcc` (with C11 support)
 * `make`
+* `python3` for the tests
 
 ### 2. Build the System
 ```bash
@@ -175,8 +190,11 @@ make
 
 ### 3. Run Automated Tests
 ```bash
-# Run in-kernel tests (56/56) + Linux POSIX compliance TDD test suite (394/394)
+# In-kernel tests, shell and command tests, and regression tests
 make test
+
+# The regression tests and a minute of fuzzing with AddressSanitizer and UBSan
+make sanitize
 
 # Or run the complete automated end-to-end verification script:
 ./tests/run_tests.sh
@@ -190,6 +208,11 @@ make run
 ./bin/holy_unix
 ```
 
+To keep your files and command history between sessions, name a disk file (made when it does not exist):
+```bash
+./bin/holy_unix --disk ~/holynix.disk
+```
+
 To run commands non-interactively in batch mode:
 ```bash
 ./bin/holy_unix -c "castle -m; flight; matrix; holyfetch; curl -i http://localhost/; man ls"
@@ -201,7 +224,7 @@ To run commands non-interactively in batch mode:
 
 HolyNix is verified on every commit across a **4-runner CI matrix** on GitHub Actions:
 
-| Runner OS | Compiler | In-Kernel (56/56) | POSIX TDD (394/394) | End-to-End Suite |
+| Runner OS | Compiler | In-Kernel (56/56) | Shell & commands (394/394) | End-to-End Suite |
 | :--- | :---: | :---: | :---: | :---: |
 | **Ubuntu Linux** (`ubuntu-latest`) | `gcc` | **PASS** | **PASS** | **PASS** |
 | **Ubuntu Linux** (`ubuntu-latest`) | `clang` | **PASS** | **PASS** | **PASS** |
@@ -210,9 +233,9 @@ HolyNix is verified on every commit across a **4-runner CI matrix** on GitHub Ac
 
 ---
 
-## Test-Driven Development (TDD) Compliance Matrix
+## Test Suites
 
-HolyNix incorporates 23 comprehensive TDD suites verifying 388 compliance assertions:
+`tests/test_linux_kernel.c` has 23 suites with 394 checks of behaviour modelled on Linux. They are not a POSIX conformance test:
 
 | Suite | Category | Verifications | Status |
 | :---: | :--- | :--- | :---: |
@@ -227,7 +250,7 @@ HolyNix incorporates 23 comprehensive TDD suites verifying 388 compliance assert
 | **9** | **Manuals & Network Client** | `man ls`, `man cat`, `apropos raycast`, `whatis curl`, `curl -i` headers, `stty size`, `stty` baud rate | **100% PASS** |
 | **10**| **Security, Loops & Classic Games** | `id`, `groups`, `su root`, `sudo whoami`, `test -f`, `[ -d ]`, `for` loop, `if/then/else`, `castle -m`, `afteregypt`, `flappy`, `wintile` | **100% PASS** |
 | **11**| **Linux Core Text Pipelines** | `cut -d: -f1`, `cut -d: -f3`, `tr a-z A-Z`, `tr 0-9 A-J`, `tr -d`, `sed` (global, single, multi-line), `basename`, `dirname`, `paste`, `fold -w` | **100% PASS** |
-| **12**| **Microkernel & Music System** | `/proc/modules`, `lsmod`, `insmod`, `rmmod`, `/proc/vmstat`, `vmstat`, `pstree`, `ulimit`, `ipcs`, `holyfetch`, `play`, `juke`, `screenshot` | **100% PASS** |
+| **12**| **Modules & Music System** | `/proc/modules`, `lsmod`, `insmod`, `rmmod`, `/proc/vmstat`, `vmstat`, `pstree`, `ulimit`, `ipcs`, `holyfetch`, `play`, `juke`, `screenshot` | **100% PASS** |
 | **13**| **Introspection, Flight & Limits** | `flight -p -r -a` 3D HUD, `matrix` rain, `linecnt` VFS counts, `hcbench`, `godword`, `which` missing errors, `type` alias/builtin/not-found, `hostname` root check & procfs sync, `sync`, `who`, `w`, `nl`, `xxd`, `time` | **100% PASS** |
 | **14**| **Command Line Matrix & Aliases** | `cal`, `seq` multi-step, `top -n 1`, `theme`, `clear`, `help`, `true`/`false` exit codes, `beep`, `godsong`, `donut`, `stty size/-a`, `whereis`, `split`, `toslinecnt`, `neofetch`, `fbgrab`, `more`, `getgod`, `music`, `godwords`, `poke`, `memdump`, `peek`, `u` disasm, `cron`, `crontab -a`, `redsea inspect/ls`, `bible`, `godpassage`, `ulimit -s/-u`, `ipcs`, `passwd` | **100% PASS** |
 | **15**| **RedSea Contiguous Cluster FS** | `redsea cat`, `redsea put`, `redsea extract`, `redsea fsck --json`, `redsea inspect --json`, `redsea ls --json`, corrupted volume rejection | **100% PASS** |
@@ -242,7 +265,7 @@ HolyNix incorporates 23 comprehensive TDD suites verifying 388 compliance assert
 
 ---
 
-## Interactive Shell Command Reference (75+ Builtins)
+## Interactive Shell Command Reference
 
 | Category | Command | Description |
 | :--- | :--- | :--- |
@@ -252,8 +275,8 @@ HolyNix incorporates 23 comprehensive TDD suites verifying 388 compliance assert
 | | `mkdir [-p] [dir]` | Creates directories in the VFS |
 | | `rmdir [dir]` | Removes an empty directory |
 | | `touch [file]` | Creates an empty file or updates timestamp |
-| | `rm [file]` | Removes a file from the VFS |
-| | `cp <src> <dst>` | Copies a file |
+| | `rm [-r, -f] <path...>` | Removes files, or directories with `-r` |
+| | `cp [-r] <src...> <dst>` | Copies files, or directories with `-r` |
 | | `mv <src> <dst>` | Moves or renames a file |
 | | `ln -s <src> <dst>` | Creates a symbolic link |
 | | `readlink <link>` | Displays target path of a symbolic link |
@@ -263,7 +286,7 @@ HolyNix incorporates 23 comprehensive TDD suites verifying 388 compliance assert
 | **Text Processing** | `cat [file...]` | Displays file, device, or procfs node content |
 | | `head [-n lines] [f]`| Outputs the first $N$ lines of a file |
 | | `tail [-n lines] [f]`| Outputs the last $N$ lines of a file |
-| | `grep <pattern> [f]` | Searches for pattern in file or stdin pipeline |
+| | `grep [-i -n -v -c -q -E -F] <pattern> [f...]` | Prints the lines that match a regular expression |
 | | `wc [-l, -w, -c] [f]`| Counts lines, words, and bytes |
 | | `cut [-d delim] [-f n]`| Extracts selected fields from lines |
 | | `tr [-d] set1 [set2]`| Translates or deletes characters from standard input |
@@ -285,21 +308,22 @@ HolyNix incorporates 23 comprehensive TDD suites verifying 388 compliance assert
 | | `case WORD in PAT\|PAT) ...;; esac` | Pattern matching with `*`, `?`, `[a-z]`, `[!x]` |
 | | `name() { ...; }` | Defines a function; `$1`..`$9`, `$#`, `$@`, `return [N]` |
 | | `cmd <<EOF` ... `EOF` | Here-document: the lines up to `EOF` are the command's input, with `$VAR`, `$(( ))` and `$( )` expanded; `<<'EOF'` keeps them as written, `<<-EOF` strips leading tabs (body up to 4096 characters) |
+| | `read [-r] NAME...` | Reads a line of input into variables; status 1 at the end of the input |
 | | `exit [N]` | Ends the shell with status `N` (0-255), or with the last command's status |
 | | `NAME=value` / `unset NAME` | Sets (or, before a command, sets for that command) and removes shell variables |
 | | `$(( ))`, `$(...)`, `${NAME:-word}` | Arithmetic, command substitution and parameter expansion |
-| **Multi-User Security** | `id [user]` | Prints real and effective user ID, group ID, and groups |
+| **Users** | `id [user]` | Prints real and effective user ID, group ID, and groups |
 | | `whoami` | Prints the active username (`root`, `terry`, `god`) |
 | | `groups [user]` | Lists group memberships |
 | | `su [user]` | Switches active user context to root, terry, or god |
-| | `sudo <command>` | Executes command with superuser (UID 0) privileges |
-| | `passwd [user]` | Updates user password |
-| **Manual Pages & Network**| `man [sec] <page>` | Displays formatted manual page from `/usr/share/man` |
+| | `sudo <command>` | Executes a command as root, without asking for a password |
+| | `passwd [user]` | Says that HolyNix has no passwords |
+| **Manual Pages & Network**| `man [sec] <page>` | Displays a manual page |
 | | `apropos <keyword>` | Searches manpage summaries for matching keyword |
 | | `whatis <command>` | Displays one-line description of command |
-| | `curl [-i, -s, -o] <url>` | HTTP network client fetching web payloads and headers |
-| | `stty [size, raw, cooked]`| Inspects and modifies terminal line settings |
-| **Job Control & Shell**| `command &` | Executes a command in the background |
+| | `curl [-i, -s, -o] <url>` | Simulated HTTP client with made-up answers |
+| | `stty [-a, size]`| Shows terminal line settings |
+| **Job Control & Shell**| `command &` | Runs a command as a job (to its end, there is no preemption) |
 | | `jobs` | Lists active background jobs |
 | | `fg [%job_id]` | Brings a background job to the foreground |
 | | `bg [%job_id]` | Resumes a stopped job in the background |
@@ -312,13 +336,13 @@ HolyNix incorporates 23 comprehensive TDD suites verifying 388 compliance assert
 | **System & Introspection**| `which <command>` | Resolves command path in `/bin` or alias |
 | | `type <command>` | Identifies command type (builtin, alias) |
 | | `hostname [name]` | Displays or updates kernel hostname |
-| | `sync` | Flushes dirty VFS filesystem blocks to storage |
+| | `sync` | Writes the file system to the `--disk` file |
 | | `who` / `w` | Shows active terminal sessions, uptime, and load averages |
 | | `time <command>` | Times command execution (real, user, sys duration) |
 | | `sysctl [-a \| -w]`| Reads or updates kernel parameters (/proc/sys/*) |
 | | `tar [-cf \| -tf \| -xf]`| Packs, lists, or extracts POSIX USTAR archives |
-| | `ping [-c count] <ip>`| Sends ICMP echo requests and computes RTT latency |
-| | `netstat` | Displays network interfaces and active sockets |
+| | `ping [-c count] <ip>`| Simulated ping with made-up times |
+| | `netstat` | Simulated interfaces and sockets |
 | | `crontab [-l \| -a]` | Views or adds scheduled cron tasks |
 | | `cron` | Displays cron scheduler daemon status |
 | | `ps` | Displays snapshot of active tasks/processes |
@@ -327,19 +351,19 @@ HolyNix incorporates 23 comprehensive TDD suites verifying 388 compliance assert
 | | `pstree` | Displays hierarchical process tree |
 | | `ulimit [-n, -a]` | Displays or configures process resource limits |
 | | `ipcs` | Displays message queues, shared memory, and semaphores |
-| | `lsmod` / `insmod` / `rmmod` | Linux microkernel module loader and inspector |
-| | `vmstat` | Displays virtual memory metrics and paging table |
+| | `lsmod` / `insmod` / `rmmod` | Simulated module list |
+| | `vmstat` | Displays memory statistics |
 | | `df [-h]` | Displays filesystem disk space usage and free inodes |
 | | `du [-h] [path]` | Estimates disk space usage of files and directories |
 | | `uname [-a]` | Displays operating system name, kernel version, and architecture |
 | | `uptime` | Shows system uptime and scheduler tick count |
 | | `date [-u]` | Displays current date and UTC time |
-| | `dmesg` | Displays kernel boot log and hardware ring buffer |
+| | `dmesg` | Displays the start-up log |
 | **TempleOS Classics** | `castle [-m]` | Castle Frankenstein 3D raycasting maze with 2D map |
 | | `flight` | TempleOS 3D wireframe terrain & cockpit flight simulator |
 | | `matrix` | TempleOS green digital code rain visualizer |
 | | `linecnt` | TempleOS 100,000 LOC divine limit compliance verifier |
-| | `hcbench` | HolyC JIT compiler throughput & system benchmark |
+| | `hcbench` | Measures the HolyC interpreter, system calls and file reads |
 | | `holyfetch` / `neofetch`| TempleOS system badge, specs, and VGA color palette |
 | | `play` / `music [str]` | Plays musical notes using HolyC music string notation |
 | | `juke` | TempleOS divine jukebox playing Terry Davis hymns |
@@ -353,17 +377,16 @@ HolyNix incorporates 23 comprehensive TDD suites verifying 388 compliance assert
 | | `godpassage` | Spontaneous divine scripture oracle reading |
 | | `godword [n]` | Directly outputs random divine words from God's vocabulary |
 | | `goddoodle` | Generates 16-color TempleOS VGA ASCII art |
-| | `redsea [inspect \| ls]`| 64-bit flat cluster RedSea filesystem driver |
-| | `memdump` / `peek` | Ring-0 hex and ASCII memory inspector |
-| | `poke <addr> <val>` | Writes byte directly to memory address |
-| | `disasm` / `u [addr]`| In-kernel x86-64 machine instruction disassembler |
+| | `redsea [inspect \| ls]`| RedSea-style image tool (also `cat`, `put`, `extract`, `fsck`) |
+| | `memdump` / `peek` | Shows the simulated RAM |
+| | `poke <addr> <val>` | Writes a byte to the simulated RAM |
+| | `disasm` / `u [addr]`| x86-64 instruction decoder (`--hex BYTES`) |
 | | `hpm [list \| install]`| Holy Package Manager to browse and install packages |
 | | `god [n]` | Speaks $n$ random words from Terry Davis's divine oracle |
 | | `beep [freq] [ms]` | Emulates PC speaker frequency tone |
 | | `godsong` | Generates divine melody and religious lyrics |
 | | `donut` | Renders animated 3D wireframe spinning cube in ASCII |
 | | `holyc [file.HC]` | Runs HolyC script or enters interactive HolyC REPL |
-| | `theme` | Toggles TempleOS 16-color VGA Blue mode / Dark Unix mode |
 | | `theme` | Toggles TempleOS 16-color VGA Blue mode / Dark Unix mode |
 
 ---
@@ -387,7 +410,7 @@ terry@holy-unix:/home/terry$ castle -m
   Player Pos: (3.5, 3.5) | Facing: 0 deg | HP: 100
 ```
 
-### 2. HTTP Client Fetching URL & Headers
+### 2. Simulated HTTP Client
 ```bash
 terry@holy-unix:/home/terry$ curl -i http://localhost/
 HTTP/1.1 200 OK
@@ -406,7 +429,7 @@ Connection: close
 </html>
 ```
 
-### 3. POSIX Multi-User Privilege Escalation
+### 3. Switching Users
 ```bash
 terry@holy-unix:/home/terry$ id
 uid=1000(terry) gid=1000(terry) groups=1000(terry),10(wheel),100(users)
@@ -452,7 +475,7 @@ Read contiguous sectors, allocate clusters in the Sector 1 bitmap, extract files
 ./bin/holy_unix -c "echo 'Divine Payload' > /tmp/p.txt; redsea put /boot/redsea.img /tmp/p.txt PAYLOAD.TXT; redsea extract /boot/redsea.img PAYLOAD.TXT /tmp/out.txt; cat /tmp/out.txt"
 ```
 
-### 2. Recursive-Descent HolyC Evaluator (`--eval`), Control Flow & Ring-0 x86-64 Disassembler
+### 2. Recursive-Descent HolyC Evaluator (`--eval`), Control Flow & x86-64 Disassembler
 Evaluate inline HolyC code with operator precedence, control flow (`for`, `while`, `if`/`else`), inline assembly register arithmetic, and raw x86-64 byte sequence disassembly:
 ```bash
 ./bin/holy_unix --eval 'I64 acc = 0; for (I64 i = 1; i <= 5; i++) { acc += i * 2; }; "acc=%d\n", acc;'
@@ -471,7 +494,7 @@ Inspect HolyC translation units in JSON format or run fast C11 syntax and type c
 ```
 
 ### 4. Structured JSON Kernel Introspection, DolDoc Analysis & Benchmarks
-Query kernel subsystems, DolDoc document metrics, and JIT benchmarks in structured JSON:
+Query kernel subsystems, DolDoc document metrics, and benchmarks in structured JSON:
 ```bash
 ./bin/holy_unix --version
 ./bin/holy_unix --bench --json
