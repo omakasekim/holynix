@@ -172,6 +172,92 @@ static char *resolve_include_file(const char *inc_name, const char *current_file
     return NULL;
 }
 
+/* The end of the string or character literal that starts at p, or `end` when it is not closed. */
+static const char *skip_literal(const char *p, const char *end) {
+    char quote = *p++;
+    while (p < end && *p != quote) p += (*p == '\\' && p + 1 < end) ? 2 : 1;
+    return p < end ? p + 1 : end;
+}
+
+/* The next ',' at p that is outside brackets and quotes, or `end`. */
+static const char *next_comma(const char *p, const char *end) {
+    int depth = 0;
+    while (p < end) {
+        if (*p == '"' || *p == '\'') {
+            p = skip_literal(p, end);
+            continue;
+        }
+        if (*p == '(' || *p == '[' || *p == '{') depth++;
+        else if (*p == ')' || *p == ']' || *p == '}') depth--;
+        else if (*p == ',' && depth == 0) return p;
+        p++;
+    }
+    return end;
+}
+
+static void buf_append_range(Buffer *b, const char *p, const char *end) {
+    while (p < end) buf_append_char(b, *p++);
+}
+
+/*
+ * Emits an implicit print, "format", args. HolyC integers are 64 bits wide and %d prints all of them, but in C it
+ * takes an int; so %d %i %u %x %X %o become %lld ... and their arguments are converted to long long.
+ */
+static void emit_print(Buffer *out, const char *stmt, size_t n) {
+    const char *end = stmt + n;
+    const char *p = stmt;
+    while (p < end && (*p == '"' || isspace((unsigned char)*p))) {
+        if (*p == '"') p = skip_literal(p, end);
+        else p++;
+    }
+    const char *fmt_end = p;
+    buf_append_str(out, "Print(");
+    if (p < end && *p != ',') { /* a macro is part of the format: leave it as it is */
+        buf_append_range(out, stmt, end);
+        buf_append_char(out, ')');
+        return;
+    }
+
+    char wide[64] = {0}; /* which arguments to convert */
+    size_t arg = 0;
+    for (const char *f = stmt; f < fmt_end; ++f) {
+        buf_append_char(out, *f);
+        if (*f == '\\' && f + 1 < fmt_end) {
+            buf_append_char(out, *++f);
+            continue;
+        }
+        if (*f != '%') continue;
+        while (f + 1 < fmt_end && strchr("-+ #0123456789.*", f[1])) {
+            if (f[1] == '*') arg++;
+            buf_append_char(out, *++f);
+        }
+        if (f + 1 >= fmt_end) continue;
+        if (f[1] == '%') {
+            buf_append_char(out, *++f);
+            continue;
+        }
+        if (strchr("diuxXo", f[1])) {
+            buf_append_str(out, "ll");
+            if (arg < sizeof(wide)) wide[arg] = 1;
+        }
+        arg++;
+    }
+
+    for (size_t i = 0; p < end; ++i) {
+        const char *stop = next_comma(p + 1, end);
+        buf_append_char(out, ',');
+        if (i < sizeof(wide) && wide[i]) {
+            buf_append_str(out, " (long long)(");
+            buf_append_range(out, p + 1, stop);
+            buf_append_char(out, ')');
+        } else {
+            buf_append_range(out, p + 1, stop);
+        }
+        p = stop;
+    }
+    buf_append_char(out, ')');
+}
+
 static void transpile_file_content(const char *src, const char *curr_dir, Buffer *out) {
     size_t i = 0;
     size_t len = strlen(src);
@@ -328,27 +414,27 @@ static void transpile_file_content(const char *src, const char *curr_dir, Buffer
          */
         if (at_statement_start && initializer_depth == 0 && src[i] == '"') {
             g_ast_implicit_prints++;
-            buf_append_str(out, "Print(");
+            size_t stmt = i;
             while (i < len && src[i] != ';') {
                 if (src[i] == '"') {
-                    buf_append_char(out, src[i++]);
+                    i++;
                     while (i < len && src[i] != '"') {
                         if (src[i] == '\\' && i + 1 < len) {
-                            buf_append_char(out, src[i++]);
+                            i++;
                         }
-                        buf_append_char(out, src[i++]);
+                        i++;
                     }
                     if (i < len && src[i] == '"') {
-                        buf_append_char(out, src[i++]);
+                        i++;
                     } else {
                         g_ast_lex_errors++;
                         snprintf(g_ast_error_msg, sizeof(g_ast_error_msg), "unterminated string literal in implicit print");
                     }
                 } else {
-                    buf_append_char(out, src[i++]);
+                    i++;
                 }
             }
-            buf_append_char(out, ')');
+            emit_print(out, src + stmt, i - stmt);
             if (i < len && src[i] == ';') {
                 buf_append_char(out, src[i++]);
             }
@@ -605,6 +691,11 @@ int main(int argc, char **argv) {
 
     /* Locate holyc_rt.h using realpath(path, NULL) for POSIX/glibc safety */
     char *real_rt = realpath("src/runtime/holyc_rt.h", NULL);
+    if (!real_rt && strchr(argv[0], '/')) { /* next to the tool itself, so it works from any directory */
+        char beside[PATH_MAX];
+        int w = snprintf(beside, sizeof(beside), "%.*s/../src/runtime/holyc_rt.h", (int)(strrchr(argv[0], '/') - argv[0]), argv[0]);
+        if (w < (int)sizeof(beside)) real_rt = realpath(beside, NULL);
+    }
     if (!real_rt) {
         real_rt = realpath("../src/runtime/holyc_rt.h", NULL);
     }
@@ -705,11 +796,11 @@ int main(int argc, char **argv) {
                  cc, inc_dirs, tmp_c_path);
     } else if (flag_c) {
         snprintf(cmd, sizeof(cmd),
-                 "%s -std=c11 -Wall -Wno-unused-function -Wno-pointer-sign -O2%s -c \"%s\" -o \"%s\"",
+                 "%s -std=c11 -Wall -Wno-unused-function -Wno-pointer-sign -fwrapv -O2%s -c \"%s\" -o \"%s\"",
                  cc, inc_dirs, tmp_c_path, target_out);
     } else {
         snprintf(cmd, sizeof(cmd),
-                 "%s -std=c11 -Wall -Wno-unused-function -Wno-pointer-sign -O2%s \"%s\" -o \"%s\" -lm",
+                 "%s -std=c11 -Wall -Wno-unused-function -Wno-pointer-sign -fwrapv -O2%s \"%s\" -o \"%s\" -lm",
                  cc, inc_dirs, tmp_c_path, target_out);
     }
 
