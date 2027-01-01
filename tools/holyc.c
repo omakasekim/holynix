@@ -40,7 +40,7 @@
 
 #define MAX_INCLUDES 256
 #define MAX_INC_DIRS 16
-#define HOLYC_COMPILER_VERSION "0.4.0"
+#define HOLYC_COMPILER_VERSION "0.4.1"
 
 static char g_included_files[MAX_INCLUDES][PATH_MAX];
 static int g_included_count = 0;
@@ -131,7 +131,7 @@ static void record_ast_class(const char *cname) {
         if (strcmp(g_ast_classes[i], cname) == 0) return;
     }
     if (g_ast_class_count < 128) {
-        snprintf(g_ast_classes[g_ast_class_count++], 64, "%s", cname);
+        snprintf(g_ast_classes[g_ast_class_count++], 64, "%.63s", cname);
     }
 }
 

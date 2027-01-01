@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Regression tests: each case is a bug that once existed. Usage: test_regressions.py [path to holy_unix]"""
+import calendar
 import os
 import pty
 import select
@@ -143,6 +144,66 @@ def filter_tests():
     sh("cat of a directory is an error", "cat /etc", "cat: /etc: Is a directory\n", 1)
     rc, out = run("-c", "sleep abc; echo $?; head -n x /etc/passwd; echo $?; kill abc; echo $?; chmod 99 /tmp; echo $?")
     check("wrong numbers are errors", rc == 0 and [l for l in out.split("\n") if l.isdigit()] == ["1"] * 4, out)
+
+
+def argument_tests():
+    section("Arguments and options are used, or refused")
+    two = "cd /tmp; echo 'b a' > f; echo 'a:b' > g; "
+    sh("tail -n +N starts at line N", "seq 1 20 | tail -n +18; seq 1 3 | tail -n +9", "18\n19\n20\n")
+    sh("tail -c N and -c +N count bytes", "echo abcdef | tail -c 3; echo abcdef | tail -c +5", "ef\nef\n")
+    sh("tail -n 0 prints nothing", "seq 1 3 | tail -n 0", "")
+    sh("head and tail take several files", two + "head -n 1 f g; tail -n 1 f nope g",
+       "==> f <==\nb a\n\n==> g <==\na:b\n==> f <==\nb a\ntail: nope: No such file or directory\n\n==> g <==\na:b\n", 1)
+    sh("wc takes several files and adds a total", two + "wc -l f g; wc f nope g",
+       "1 f\n1 g\n2 total\n     1     2     4 f\nwc: nope: No such file or directory\n     1     1     4 g\n     2     3     8 total\n", 1)
+    sh("sort, nl, fold, du and dirname take several files", two + "sort f g; nl f g; fold -w 2 f g; du f g; dirname a/b c",
+       "a:b\nb a\n     1\tb a\n     2\ta:b\nb \na\na:\nb\n1\tf\n1\tg\na\n.\n")
+    sh("nl does not number an empty line", "seq 1 3 | sed 's/2//' | nl", "     1\t1\n       \n     2\t3\n")
+    sh("tr -c, -d and -s", "echo 'aab 12-3' | tr -cd '0-9\\n'; echo aabbcc | tr -s ab; echo aabbcc | tr -ds a c; echo 'a, b' | tr -cs a-z '\\n'",
+       "123\nabcc\nbbc\na\nb\n")
+    sh("tr: classes and octal escapes", "echo 'Ab 1' | tr '[:lower:]' '[:upper:]'; echo 'a b' | tr ' ' '\\012'; echo 'a1 b2' | tr -d '[:digit:][:space:]'", "AB 1\na\nb\nab")
+    sh("tr refuses what it cannot do", "echo a | tr '[:foo:]' b; echo $?; echo a | tr z-a b; echo $?; echo a | tr a '[x*2]'; echo $?; echo a | tr -q a b",
+       "tr: invalid character class 'foo'\n1\ntr: the range from character 122 to 97 runs backwards\n1\n"
+       "tr: [=c=] and [c*n] are not supported\n1\ntr: invalid option -- 'q'\n", 1)
+    sh("cal takes a month and a year", "cal 2 2024", "     February 2024\nSu Mo Tu We Th Fr Sa\n             1  2  3\n 4  5  6  7  8  9 10\n"
+       "11 12 13 14 15 16 17\n18 19 20 21 22 23 24\n25 26 27 28 29\n")
+    wrong = []
+    for year in (1753, 1900, 2000, 2026, 2100, 9999):
+        rc, out = run("-c", f"cal {year}")
+        months = [m.split("\n") for m in out.rstrip("\n").split("\n\n")]
+        for month, lines in enumerate(months, 1):
+            weeks = calendar.Calendar(6).monthdayscalendar(year, month)
+            rows = [" ".join(f"{d:2}" if d else "  " for d in week).rstrip() for week in weeks]
+            title = f"{calendar.month_name[month]} {year}"
+            if rc != 0 or len(months) != 12 or lines[0].strip() != title or [r.rstrip() for r in lines[2:]] != rows:
+                wrong.append(title)
+    check("cal YEAR agrees with Python's calendar", not wrong, wrong)
+    sh("cal refuses a month or year that is none", "cal 13 2020; echo $?; cal 1700", "cal: the month must be 1 to 12\n1\ncal: the year must be 1753 to 9999\n", 1)
+    before = int(time.time())
+    rc, out = run("-c", "date '+%s %Z 100%%'; date -u +%Y-%m-%d; date -d tomorrow")
+    lines = out.split("\n")
+    days = {time.strftime("%Y-%m-%d", time.gmtime(t)) for t in (before, time.time())}
+    check("date +FORMAT", lines[0].endswith(" UTC 100%") and before <= int(lines[0].split()[0]) <= time.time() and lines[1] in days
+          and rc == 1 and "not supported" in lines[2], (rc, out))
+    sh("env runs a command with variables", "env X=1 USER=q printenv X USER; echo [$X] $USER; env A=b | tail -n 1", "1\nq\n[] terry\nA=b\n")
+    rc, out = run("-c", "uname -r; uname -n; uname -m; uname -s; uname -mn")
+    release = run("-c", "uname --json")[1].split('"release":"')[1].split('"')[0]
+    check("uname -r, -n, -m and -s", out == f"{release}\nholy-unix\nx86_64\nHolyC-Unix\nholy-unix x86_64\n", (out, release))
+    sh("history N shows the last N", "true; echo a; history 2", "a\n    2  echo a\n    3  history 2\n")
+    sh("du -h", "seq 1 400000 > /tmp/n; du /tmp/n; du -h /tmp/n", "2626\t/tmp/n\n2.6M\t/tmp/n\n")
+    sh("arguments without a use are refused", two + "uniq f g; xxd -r f; hexdump f g; df -i; du -z; uname x; env -i ls",
+       "uniq: extra argument 'g'\nxxd: invalid option '-r'\nhexdump: extra argument 'g'\ndf: invalid option '-i'\n"
+       "du: invalid option '-z'\nuname: extra argument 'x'\nenv: invalid option '-i'\n", 1)
+    sh("ls -a shows . and ..", "cd /tmp; touch .h v; ls -a; ls -l -a /home | wc -l", ".\n..\n.h\nv\n4\n")
+    rc, out = run("-c", "curl -i http://localhost/ | grep Date")
+    check("curl's answer carries today's date", any(d in out for d in {time.strftime("%a, %d %b %Y", time.gmtime(t)) for t in (before, time.time())}), out)
+    section("Functions and negation")
+    sh("\"$@\" keeps every argument whole", "f() { for a in \"$@\"; do echo \"[$a]\"; done; }; f 'a  b' '*' '' c", "[a  b]\n[*]\n[]\n[c]\n")
+    sh("\"$@\" passes arguments on", "f() { echo $#; }; g() { f \"$@\"; f \"${@}\" z; f \"x$@y\"; f \"$*\"; }; g 'a b' c; g", "2\n3\n2\n1\n0\n1\n1\n1\n")
+    sh("! negates a command and a pipeline", "! false; echo $?; ! true; echo $?; ! echo x | grep -q y && echo none; ! true || echo b", "0\n1\nnone\nb\n")
+    sh("if ! and while !", "if ! grep -q zz /etc/passwd; then echo no; fi; i=0; while ! [ $i -eq 3 ]; do i=$((i+1)); done; echo $i", "no\n3\n")
+    sh("! before a loop or an if", "! while false; do true; done; echo $?; ! if true; then false; fi && echo ok", "1\nok\n")
+    sh("a long elif keeps its fi", f"if false; then true; elif true; then echo {'w' * 995}; echo end; fi", "w" * 995 + "\nend\n")
 
 
 def fs_tests():
@@ -299,7 +360,7 @@ def terminal_tests():
         t.close()
 
 
-for group in (shell_tests, filter_tests, fs_tests, image_tests, process_tests, holyc_tests, disk_tests, terminal_tests):
+for group in (shell_tests, filter_tests, argument_tests, fs_tests, image_tests, process_tests, holyc_tests, disk_tests, terminal_tests):
     group()
 print(f"\nRegression tests: {passed} Passed, {failed} Failed")
 sys.exit(1 if failed else 0)

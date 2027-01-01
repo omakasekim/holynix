@@ -166,7 +166,7 @@ I64 NetCurl(const char *url, I64 flags, char *out_buf, I64 max_len) {
             "- flappy (TempleOS Bird Physics)\n"
             "- bible (KJV Scripture Search)\n");
     } else if (strstr(path, "version") != NULL || strcmp(path, "/version") == 0) {
-        snprintf(body, sizeof(body), "HolyC-Unix Kernel 0.4.0 (Terry Davis Memorial Edition x86_64)\n");
+        snprintf(body, sizeof(body), "HolyC-Unix Kernel 0.4.1 (Terry Davis Memorial Edition x86_64)\n");
     } else {
         snprintf(body, sizeof(body),
             "<!DOCTYPE html>\n<html>\n<head><title>HolyC Unix Web</title></head>\n"
@@ -178,16 +178,19 @@ I64 NetCurl(const char *url, I64 flags, char *out_buf, I64 max_len) {
     }
 
     size_t body_len = strlen(body);
+    char date[64];
+    time_t now = time(NULL);
+    strftime(date, sizeof(date), "%a, %d %b %Y %H:%M:%S GMT", gmtime(&now));
     I64 offset = 0;
 
     if (flags & (CURL_FLAG_VERBOSE | CURL_FLAG_HEAD_ONLY)) {
         offset += BufPrint(out_buf, offset, max_len,
             "HTTP/1.1 200 OK\r\n"
-            "Date: Sat, 24 Oct 2026 12:00:00 GMT\r\n"
+            "Date: %s\r\n"
             "Server: HolyNix-HTTP/1.0 (Terry Davis Edition)\r\n"
             "Content-Type: %s\r\n"
             "Content-Length: %zu\r\n"
-            "Connection: close\r\n\r\n",
+            "Connection: close\r\n\r\n", date,
             content_type, body_len);
     }
 

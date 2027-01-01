@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <time.h>
 #include <stdbool.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -781,7 +782,10 @@ static void test_exhaustive_command_line_matrix(void) {
     /* 14.1 Calendar and Sequence Generators (cal, seq) */
     exec_holy_unix("cal", out, sizeof(out));
     ASSERT_STR_CONTAINS(out, "Su Mo Tu We Th Fr Sa", "cal prints calendar weekday header");
-    ASSERT_STR_CONTAINS(out, "2026", "cal outputs current year");
+    char this_year[16];
+    time_t now = time(NULL);
+    strftime(this_year, sizeof(this_year), "%Y", gmtime(&now));
+    ASSERT_STR_CONTAINS(out, this_year, "cal outputs current year");
 
     exec_holy_unix("seq 4", out, sizeof(out));
     ASSERT_STR_CONTAINS(out, "1\n2\n3\n4", "seq outputs simple sequence");
@@ -1024,7 +1028,7 @@ static void test_holyc_compiler_toolchain(void) {
 
     /* 17.1 Compiler version */
     exec_raw_cmd("./tools/holyc --version 2>&1", out, sizeof(out));
-    ASSERT_STR_CONTAINS(out, "HolyC Compiler v0.4.0", "tools/holyc --version reports v0.4.0");
+    ASSERT_STR_CONTAINS(out, "HolyC Compiler v0.4.1", "tools/holyc --version reports v0.4.1");
 
     /* 17.2 AST & Transpiler JSON inspection on tests/test_holyc.HC and src/holyc/Kernel.HC */
     exec_raw_cmd("./tools/holyc --ast --json tests/test_holyc.HC 2>&1", out, sizeof(out));
@@ -1063,16 +1067,16 @@ static void test_json_introspection_and_doldoc_modes(void) {
 
     /* 18.1 CLI --version and --bench --json */
     exec_raw_cmd("./bin/holy_unix --version 2>&1", out, sizeof(out));
-    ASSERT_STR_CONTAINS(out, "HolyNix (holy_unix) v0.4.0", "holy_unix --version reports v0.4.0");
+    ASSERT_STR_CONTAINS(out, "HolyNix (holy_unix) v0.4.1", "holy_unix --version reports v0.4.1");
 
     exec_raw_cmd("./bin/holy_unix --bench --json 2>&1", out, sizeof(out));
-    ASSERT_STR_CONTAINS(out, "\"version\":\"0.4.0\"", "holy_unix --bench --json reports version 0.4.0");
+    ASSERT_STR_CONTAINS(out, "\"version\":\"0.4.1\"", "holy_unix --bench --json reports version 0.4.1");
     ASSERT_STR_CONTAINS(out, "\"ast_lines_per_sec\":", "holy_unix --bench --json reports ast_lines_per_sec");
     ASSERT_STR_CONTAINS(out, "\"vfs_iops\":", "holy_unix --bench --json reports vfs_iops");
 
     /* 18.2 Shell JSON introspection flags */
     exec_holy_unix("uname --json", out, sizeof(out));
-    ASSERT_STR_CONTAINS(out, "\"release\":\"0.4.0-holyc\"", "uname --json outputs kernel release 0.4.0-holyc");
+    ASSERT_STR_CONTAINS(out, "\"release\":\"0.4.1-holyc\"", "uname --json outputs kernel release 0.4.1-holyc");
 
     exec_holy_unix("ps --json", out, sizeof(out));
     ASSERT_STR_CONTAINS(out, "\"tasks\":[", "ps --json outputs structured tasks array");
