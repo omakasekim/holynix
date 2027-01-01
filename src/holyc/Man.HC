@@ -116,6 +116,28 @@ static const ManEntry g_man_pages[] = {
       "tar -cf ARCHIVE PATH... | tar -tf ARCHIVE | tar -xf ARCHIVE [DIRECTORY]",
       "Pack files and directories, list, or extract (to /tmp by default) USTAR archives." },
 
+    { "tail", 1, "print the last part of files",
+      "tail [-n [+]N] [-c [+]N] [FILE...]",
+      "Print the last 10 lines of each FILE or of standard input. -n N prints the last N lines and -c N the last\n"
+      "N bytes; +N prints everything from line or byte N on." },
+
+    { "tr", 1, "translate, delete or squeeze characters",
+      "tr [-c] [-d] [-s] STRING1 [STRING2]",
+      "Copy standard input, with each character of STRING1 replaced by the one at its place in STRING2.\n"
+      "Options:\n"
+      "  -c    use every character that is not in STRING1\n"
+      "  -d    delete the characters of STRING1\n"
+      "  -s    write a run of the same character, from the last string given, once\n"
+      "Strings may hold ranges (a-z), classes such as [:lower:] and the escapes \\n \\t \\r \\NNN (octal)." },
+
+    { "date", 1, "print the date and time",
+      "date [-u] [+FORMAT]",
+      "Print the date and time in UTC, or as FORMAT says (%Y-%m-%d, %H:%M:%S, %s and the like)." },
+
+    { "cal", 1, "print a calendar",
+      "cal [[MONTH] YEAR]",
+      "Print this month, MONTH (1 to 12) of YEAR, or all of YEAR. Years run from 1753 to 9999." },
+
     { "sysctl", 1, "configure kernel parameters at runtime",
       "sysctl [-a | -w KEY=VALUE]",
       "Examine and modify kernel parameters under /proc/sys." },
@@ -173,7 +195,7 @@ U0 ManDisplayPage(const ManEntry *e) {
     ShellPrintOut("\033[92mAUTHOR\033[0m\n");
     ShellPrintOut("       HolyC-Unix Kernel Team (Terry A. Davis Memorial Architecture)\n\n");
 
-    ShellPrintOut("\033[93mHolyC-Unix 0.4.0\033[0m                 \033[90mNovember 2026\033[0m                      \033[93m%s(%d)\033[0m\n",
+    ShellPrintOut("\033[93mHolyC-Unix 0.4.1\033[0m                 \033[90mJanuary 2027\033[0m                      \033[93m%s(%d)\033[0m\n",
           e->name, e->section);
 }
 

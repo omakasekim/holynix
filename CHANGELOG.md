@@ -2,6 +2,25 @@
 
 All notable changes to HolyNix (`holy_unix` and `holyc`) are documented in this file.
 
+## [0.4.1] - 2027-01-02
+
+### Fixed
+- `make test` failed from 1 January 2027 on: the test of `cal` looked for the year 2026.
+- Commands that left out part of what was asked and still reported success:
+  - `tail -n +N` printed the last N lines instead of everything from line N on, `tail -c N` printed the last 10 lines, and `tail -n 0` printed one line.
+  - `head`, `tail`, `wc`, `sort`, `nl`, `fold` and `du` used only the last (`nl`: the first) of several files. They now use all of them, and `wc` adds a total.
+  - `tr -cd SET` ignored the `-c` and deleted the wrong characters, `-s` was unknown, and classes such as `[:lower:]` and octal escapes such as `\012` were read letter by letter.
+  - `cal MONTH YEAR` printed the current month, and `date +FORMAT` the usual line.
+  - `env NAME=VALUE command` printed the environment instead of running the command.
+  - `uname -r`, `-n` and `-m` printed the system name, `history N` the whole history, and `du -h` and `df -h` plain numbers.
+  - `nl` numbered empty lines, and `ls -a` left out `.` and `..`.
+- `"$@"` joined a function's arguments into one word. It now gives each argument as a word of its own.
+- `! command` was taken for a history search ("event not found"). It now negates the exit status, also in `if !` and `while !`.
+- An `elif` part of 1,017 to 1,023 characters was refused as a syntax error ("missing 'fi'").
+- `uniq`, `xxd`, `hexdump`, `uname`, `du` and `df` refuse options and arguments they have no use for instead of passing over them.
+- The simulated `curl -i` answer carried a fixed date in October 2026.
+- 27 more regression tests cover the above.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

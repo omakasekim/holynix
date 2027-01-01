@@ -2,7 +2,7 @@
 
 [![HolyNix CI](https://github.com/omakasekim/holynix/actions/workflows/ci.yml/badge.svg)](https://github.com/omakasekim/holynix/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![HolyC: v0.4.0](https://img.shields.io/badge/HolyC-v0.4.0-blue.svg)](https://github.com/omakasekim/holynix)
+[![HolyC: v0.4.1](https://img.shields.io/badge/HolyC-v0.4.1-blue.svg)](https://github.com/omakasekim/holynix)
 
 > *"An idiot admires complexity, a genius admires simplicity."* — **Terry A. Davis**
 
@@ -284,19 +284,19 @@ HolyNix is verified on every commit across a **4-runner CI matrix** on GitHub Ac
 | | `chmod <mode> <file>`| Changes file permissions (e.g., `chmod 755 script.sh`) |
 | | `chown <uid:gid> <f>`| Changes file UID and GID ownership |
 | **Text Processing** | `cat [file...]` | Displays file, device, or procfs node content |
-| | `head [-n lines] [f]`| Outputs the first $N$ lines of a file |
-| | `tail [-n lines] [f]`| Outputs the last $N$ lines of a file |
+| | `head [-n lines, -c bytes] [f...]`| Outputs the first $N$ lines or bytes of files |
+| | `tail [-n lines, -c bytes] [f...]`| Outputs the last $N$ lines or bytes of files; `+N` starts at line or byte $N$ |
 | | `grep [-i -n -v -c -q -E -F] <pattern> [f...]` | Prints the lines that match a regular expression |
-| | `wc [-l, -w, -c] [f]`| Counts lines, words, and bytes |
+| | `wc [-l, -w, -c] [f...]`| Counts lines, words, and bytes, with a total for several files |
 | | `cut [-d delim] [-f n]`| Extracts selected fields from lines |
-| | `tr [-d] set1 [set2]`| Translates or deletes characters from standard input |
+| | `tr [-c, -d, -s] set1 [set2]`| Translates, deletes or squeezes characters from standard input; takes `a-z` and `[:lower:]` |
 | | `sed 's/pat/repl/g'` | Stream editor for pattern search and replacement |
 | | `paste <f1> <f2>` | Merges lines of files side-by-side |
-| | `fold [-w width] [f]`| Wraps input lines to fit specified column width |
+| | `fold [-w width] [f...]`| Wraps input lines to fit specified column width |
 | | `basename <path>` | Strips directory and suffix from filenames |
-| | `dirname <path>` | Extracts parent directory path |
-| | `nl [file]` | Numbers lines of files or standard input stream |
-| | `sort [-n, -r] [f]`  | Sorts text lines alphabetically or numerically |
+| | `dirname <path...>` | Extracts parent directory path |
+| | `nl [file...]` | Numbers the lines that are not empty, of files or standard input |
+| | `sort [-n, -r] [f...]`  | Sorts text lines alphabetically or numerically |
 | | `uniq [-c, -d] [f]`  | Filters or counts adjacent duplicate lines |
 | | `tee [-a] <file>`   | Writes stdin simultaneously to stdout and file |
 | | `diff <file1> <file2>`| Compares two files line by line |
@@ -306,7 +306,8 @@ HolyNix is verified on every commit across a **4-runner CI matrix** on GitHub Ac
 | | `if cond; then ... [elif ...] [else ...] fi` | Conditional branch execution |
 | | `while` / `until cond; do ... done` | Conditional loop execution; `break` and `continue` |
 | | `case WORD in PAT\|PAT) ...;; esac` | Pattern matching with `*`, `?`, `[a-z]`, `[!x]` |
-| | `name() { ...; }` | Defines a function; `$1`..`$9`, `$#`, `$@`, `return [N]` |
+| | `name() { ...; }` | Defines a function; `$1`..`$9`, `$#`, `$@`, `return [N]`; `"$@"` keeps every argument whole |
+| | `! command` | Turns a command's or pipeline's exit status round |
 | | `cmd <<EOF` ... `EOF` | Here-document: the lines up to `EOF` are the command's input, with `$VAR`, `$(( ))` and `$( )` expanded; `<<'EOF'` keeps them as written, `<<-EOF` strips leading tabs (body up to 4096 characters) |
 | | `read [-r] NAME...` | Reads a line of input into variables; status 1 at the end of the input |
 | | `exit [N]` | Ends the shell with status `N` (0-255), or with the last command's status |
@@ -329,10 +330,10 @@ HolyNix is verified on every commit across a **4-runner CI matrix** on GitHub Ac
 | | `bg [%job_id]` | Resumes a stopped job in the background |
 | | `alias [K=V]` | Defines or displays shell command aliases |
 | | `unalias <name>` | Removes a defined alias |
-| | `history` | Displays numbered list of past executed commands |
+| | `history [N]` | Displays numbered list of past executed commands, or of the last $N$ |
 | | `!n` / `!!` | Re-executes the $N$-th command or the previous command |
 | | `export KEY=VALUE` | Sets an environment variable |
-| | `env` | Displays all exported environment variables |
+| | `env [K=V...] [command]` | Displays the environment variables, or runs a command with some of them set |
 | **System & Introspection**| `which <command>` | Resolves command path in `/bin` or alias |
 | | `type <command>` | Identifies command type (builtin, alias) |
 | | `hostname [name]` | Displays or updates kernel hostname |
@@ -354,10 +355,11 @@ HolyNix is verified on every commit across a **4-runner CI matrix** on GitHub Ac
 | | `lsmod` / `insmod` / `rmmod` | Simulated module list |
 | | `vmstat` | Displays memory statistics |
 | | `df [-h]` | Displays filesystem disk space usage and free inodes |
-| | `du [-h] [path]` | Estimates disk space usage of files and directories |
-| | `uname [-a]` | Displays operating system name, kernel version, and architecture |
+| | `du [-h] [path...]` | Estimates disk space usage of files and directories |
+| | `uname [-a, -s, -n, -r, -m]` | Displays operating system name, kernel version, and architecture |
 | | `uptime` | Shows system uptime and scheduler tick count |
-| | `date [-u]` | Displays current date and UTC time |
+| | `date [-u] [+FORMAT]` | Displays current date and UTC time, in any `strftime` format |
+| | `cal [[month] year]` | Displays this month, or the month or year asked for |
 | | `dmesg` | Displays the start-up log |
 | **TempleOS Classics** | `castle [-m]` | Castle Frankenstein 3D raycasting maze with 2D map |
 | | `flight` | TempleOS 3D wireframe terrain & cockpit flight simulator |
